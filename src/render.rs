@@ -54,6 +54,11 @@ impl PixelCanvas {
             self.width = w;
             self.height = h;
             self.pixels.resize(w.saturating_mul(h), DAY_BG);
+            // A maximized 4K canvas is about 32 MB; give that back when the
+            // window shrinks instead of keeping the largest allocation.
+            if self.pixels.capacity() > self.pixels.len().saturating_mul(2) {
+                self.pixels.shrink_to_fit();
+            }
         }
     }
 
@@ -85,6 +90,13 @@ impl PixelCanvas {
         let ly_min = ((v0 * tiles_per_side as f64).floor() as i32).max(0);
         let lx_max = ((u1 * tiles_per_side as f64).floor() as i32).min(tiles_per_side - 1);
         let ly_max = ((v1 * tiles_per_side as f64).floor() as i32).min(tiles_per_side - 1);
+
+        // Keep the whole visible set resident (that is what stopped the
+        // flicker), but let the cache shrink back down with the view
+        // instead of holding the largest working set ever needed.
+        let visible = ((lx_max - lx_min + 1).max(0) as usize)
+            * ((ly_max - ly_min + 1).max(0) as usize);
+        tiles.set_view_budget(visible);
 
         for ly in ly_min..=ly_max {
             for lx in lx_min..=lx_max {
@@ -666,5 +678,19 @@ mod tests {
         };
         c.draw_player(&cam, &p);
         assert_eq!(c.pixels[32 * 64 + 32], 0x000E_A5E9);
+    }
+
+    #[test]
+    fn canvas_shrink_releases_oversized_buffer() {
+        let mut c = PixelCanvas::new();
+        c.resize(2000, 2000);
+        assert!(c.pixels.capacity() >= 2000 * 2000);
+        c.resize(64, 64);
+        assert_eq!(c.pixels.len(), 64 * 64);
+        assert!(
+            c.pixels.capacity() < 2000 * 2000,
+            "capacity {} should shrink back down",
+            c.pixels.capacity()
+        );
     }
 }
