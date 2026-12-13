@@ -586,7 +586,7 @@ impl AppState {
             }
         }
         if added > 0 {
-            self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang item(s)");
+            self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang/weapon item(s)");
             self.save_progress();
             self.invalidate();
         }
