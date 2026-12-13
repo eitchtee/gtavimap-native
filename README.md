@@ -12,6 +12,7 @@ Small native Windows companion map (~850 KB single `.exe`, written in Rust with 
 - Attaches read-only to `larp.exe` or `vodka.exe` (`ReadProcessMemory`, leaving game executables and your shader cache untouched) using `logs/play.log` or a direct PE memory scan when no `play.log` is present. Decodes live player position and heading (verified on build `1.0.2.1`), auto-enables `Follow (G)` once per session, shows distance to hovered pins, and polls `CCollectableManager` every 1.5 s to auto-mark collected items live. Falls back to reading your latest `ASAV` save when the game is closed.
 - Click markers to toggle found state (saved atomically to `progress.json` next to `GTAVIMap.exe`). Permanent places (safehouses, shops, ATMs, hospitals, ...) stay visible under Hide Found.
 - Syncs your latest `ASAV` save offline: collectibles, hideout luxury watches, completion %, and discovered locations / cleared gang operations / discovered vehicles counts.
+- Reads robberies (`robbed` stats), stunt jumps / knife flights / under-the-bridge flights (`completionstate` stats) and cleared gang operations from your save, and marks each one's pin by name or position (ids named by [NotHGM/gta6-hash-database](https://github.com/NotHGM/gta6-hash-database), MIT).
 - Weapon, vehicle, gang and `Other` pins are split by subtype (unique weapons vs pickups, vehicle requests/spawns, Wyman cars, shipwrecks, car meets, ...); saved category toggles from older versions carry over.
 - Live 250-point breadcrumb trail (`T`, `Shift+T` clears), nearest-uncollected jump (`N`), and custom pins with a route-distance line (`Shift` + right-click drops a pin, `X` clears).
 - Hotkeys: search (`F`), solo category (right-click), hide found (`H`), toggle Day/Night (`D`), follow player (`G`), collapse sidebar (`Tab`).
@@ -29,5 +30,7 @@ Output: `target/release/GTAVIMap.exe`.
 - Marker and location data: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) (CC BY 4.0).
 - `ASAV` save decryption and LZ4 block decoding adapted from [Noamb15/gta6-ps5-to-victory](https://github.com/Noamb15/gta6-ps5-to-victory) (MIT License); crypto parameters are fetched at runtime and verified by SHA-256, and none are stored in this repo.
 - Build `1.0.2.1` `COLLECTABLE` native RVA reference via [letilav0/VISE](https://github.com/letilav0/VISE) (`profiles/natives.1.0.2.1.json`).
+- Card positions by native hash: `card_map.json` from [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker), fetched at runtime.
+- Stunt positions by stat id: [GTAVIMap](https://jeanropke.github.io/GTAVIMap/) native data, fetched at runtime.
 - Map tiles: fetched at runtime from `map-tiles.b-cdn.net` (Day/Night zoom 8 to 17). Map imagery belongs to Rockstar Games.
 - This repository contains original Rust client code only.

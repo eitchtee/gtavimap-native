@@ -38,6 +38,29 @@ const BRIDGE_FILES: &[(&str, &str)] = &[
     ("style_mags", "data/gtavi/native-style-magazines.json"),
 ];
 
+const CARD_MAP_HOST: &str = "raw.githubusercontent.com";
+const CARD_MAP_PATH: &str = "/Matotoru/LootGoblinTracker/main/vendor/gta6-weapons-data/card_map.json";
+const CARD_MAP_REL: &str = "lootgoblin/card_map.json";
+
+// Save keys and stat ids named by NotHGM/gta6-hash-database (MIT).
+const SEC_STATS: &str = "$0x0635cbd9";
+const STATS_BASES: &str = "$0x50983a95"; // UniqueBaseIds
+const STATS_ITEMS: &str = "$0x592f1d24"; // UniqueItemIds
+const STATS_SCOPES: &str = "$0xe93457ea"; // UniqueScopes
+const STATS_COL_BASE: &str = "$0x92f37a48"; // baseIds
+const STATS_COL_ITEM: &str = "$0x4d20ff5b"; // itemIds
+const STATS_COL_SCOPE: &str = "$0x46be9d78"; // scopes
+const STATS_COL_VALUE: &str = "$0x450ce2f0"; // DataValues
+const STAT_ROBBED: u32 = 0x3CC7_FBB1;
+const STAT_COMPLETION_STATE: u32 = 0x9164_BFEF;
+const SCOPE_STORY: u32 = 0x5B5E_EFFE; // story000
+
+const HASH_DB_HOST: &str = "raw.githubusercontent.com";
+const HASH_DB_ROBBERIES: (&str, &str) = ("hashdb/robbery_locations.tsv", "/NotHGM/gta6-hash-database/main/data/save/robbery_locations.tsv");
+const HASH_DB_GANGS: (&str, &str) = ("hashdb/gang_operations.tsv", "/NotHGM/gta6-hash-database/main/data/save/gang_operations.tsv");
+/// jeanropke files whose marker/checklist keys end in the `completionstate` stat id.
+const STUNT_FILES: &[&str] = &["data/gtavi/native-stunt-jumps.json", "data/gtavi/native-aerial-stunts.json"];
+
 /// CodeSaveBlock section containing UniqueCollectibles (0xbc515b02) and InfiniteCollectibles (0xa474d047).
 const SEC_COLLECTIBLES: &str = "$0xe4fcc5fa";
 /// Discovery FlagState section (`StateFlags & 0x80`): robbery / gang locations seen.
@@ -63,6 +86,10 @@ pub struct DecodedSaveCollectibles {
     pub unique_found: HashSet<u32>,
     /// JOAAT hashes (unsigned u32) with non-zero stateFlags in InfiniteCollectibles.
     pub infinite_found: HashSet<u32>,
+    /// Robbery location ids with a non-zero `robbed.<loc>/story000` stat.
+    pub robbed: HashSet<u32>,
+    /// Stunt jump / knife flight / under-bridge ids with a non-zero `completionstate.<id>/story000` stat.
+    pub stunts_done: HashSet<u32>,
     /// Completion percentage from ASAV header offset 0x158.
     pub completion_pct: f32,
     /// Discovery location hashes (FlagState `Name`, `StateFlags & 0x80`): robbery / gang locations seen.
@@ -118,6 +145,8 @@ struct BridgeMarker {
     y: Option<f64>,
     #[serde(default)]
     screenshot: Option<Value>,
+    #[serde(default)]
+    checklist: Option<Value>,
 }
 
 /// Standard GTA/RAGE case-insensitive Jenkins one-at-a-time hash.
@@ -333,6 +362,12 @@ fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollect
 
     // Unique / Infinite collectibles (section e4fcc5fa), first matching block wins.
     for blk in blocks {
+        if let Some(stats) = find_object_key_ci(blk, SEC_STATS) {
+            read_stats(stats, &mut out);
+        }
+    }
+
+    for blk in blocks {
         let Some(sec) = find_object_key_ci(blk, SEC_COLLECTIBLES) else {
             continue;
         };
@@ -357,6 +392,35 @@ fn norm_key(s: &str) -> String {
     let s = s.trim().strip_prefix('$').unwrap_or(s.trim());
     let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     s.to_ascii_lowercase()
+}
+
+/// Stats are stored column-wise per value type: `baseIds`/`itemIds`/`scopes` index into the
+/// `UniqueBaseIds`/`UniqueItemIds`/`UniqueScopes` hash lists, `DataValues` holds the values.
+fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
+    let list = |k: &str| stats.get(k).and_then(as_jsav_array).cloned().unwrap_or_default();
+    let (bases, items, scopes) = (list(STATS_BASES), list(STATS_ITEMS), list(STATS_SCOPES));
+    let Some(obj) = stats.as_object() else { return };
+    for table in obj.values() {
+        let col = |k: &str| table.get(k).and_then(as_jsav_array);
+        let (Some(b), Some(i), Some(sc), Some(v)) = (col(STATS_COL_BASE), col(STATS_COL_ITEM), col(STATS_COL_SCOPE), col(STATS_COL_VALUE)) else {
+            continue;
+        };
+        for r in 0..b.len().min(i.len()).min(sc.len()).min(v.len()) {
+            let at = |ids: &[Value], idx: &Value| idx.as_u64().and_then(|n| ids.get(n as usize)).and_then(parse_hash_val);
+            let (Some(base), Some(item), Some(scope)) = (at(&bases, &b[r]), at(&items, &i[r]), at(&scopes, &sc[r])) else {
+                continue;
+            };
+            let set = match base {
+                STAT_ROBBED => &mut out.robbed,
+                STAT_COMPLETION_STATE => &mut out.stunts_done,
+                _ => continue,
+            };
+            let nonzero = v[r].as_f64().is_some_and(|x| x != 0.0) || v[r].as_bool() == Some(true);
+            if scope == SCOPE_STORY && nonzero {
+                set.insert(item);
+            }
+        }
+    }
 }
 
 fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
@@ -581,6 +645,11 @@ fn extract_found_hashes(tbl: &Value, out: &mut HashSet<u32>) {
 }
 
 fn fetch_bridge_json(client: &HttpClient, cache_dir: &Path, rel: &str) -> Option<Vec<u8>> {
+    fetch_cached(client, cache_dir, rel, BRIDGE_HOST, &format!("/GTAVIMap/{rel}"))
+}
+
+/// Fetch `host` + `url_path` once into `cache/bridge/<rel>` (or reuse a legacy `cache/data/<rel>` copy).
+fn fetch_cached(client: &HttpClient, cache_dir: &Path, rel: &str, host: &str, url_path: &str) -> Option<Vec<u8>> {
     // Reuse existing cached JeanRopke JSON if present, otherwise fetch once into cache/data/bridge/.
     let legacy = cache_dir.join("data").join(rel.replace('/', "\\"));
     if let Ok(b) = fs::read(&legacy) {
@@ -594,8 +663,7 @@ fn fetch_bridge_json(client: &HttpClient, cache_dir: &Path, rel: &str) -> Option
             return Some(b);
         }
     }
-    let url_path = format!("/GTAVIMap/{rel}");
-    let bytes = client.get_https(BRIDGE_HOST, &url_path).ok()?;
+    let bytes = client.get_https(host, url_path).ok()?;
     if let Some(p) = local.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -714,6 +782,53 @@ impl SaveBridge {
             }
         }
 
+        // 1b. LootGoblinTracker card map: every card's native hash with its world position.
+        if let Some(bytes) = fetch_cached(client, cache_dir, CARD_MAP_REL, CARD_MAP_HOST, CARD_MAP_PATH) {
+            for (h, gx, gy) in parse_card_map(&bytes) {
+                if let Some(mk) = nearest_marker_key(markers, categories, "card", gx, gy, 45.0) {
+                    add(h, mk);
+                }
+            }
+        }
+
+        // 1c. Robberies and gang operations: save ids -> names (hash database) -> pins with that name.
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1) {
+            for (id, label) in tsv_pairs(&tsv, "id", "label") {
+                for mk in markers_named(markers, categories, &["store", "smash", "bank", "payday"], &label, false) {
+                    add(id, mk);
+                }
+            }
+        }
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_GANGS.0, HASH_DB_HOST, HASH_DB_GANGS.1) {
+            for (id, name) in tsv_pairs(&tsv, "owner_hash", "map_name") {
+                for mk in markers_named(markers, categories, &["gang"], &name, true) {
+                    add(id, mk);
+                }
+            }
+        }
+
+        // 1d. Stunt jumps, knife flights, under-the-bridge: `completionstate` id -> jeanropke coords -> nearest pin.
+        for rel in STUNT_FILES {
+            let Some(cats) = fetch_bridge_json(client, cache_dir, rel).and_then(|b| serde_json::from_slice::<Vec<BridgeCat>>(&b).ok()) else {
+                continue;
+            };
+            for c in cats {
+                let (kind, radius) = match c.key.as_str() {
+                    "native_stunt_jumps" => ("stunt", 120.0),
+                    "native_knife_flights" => ("knife", 120.0),
+                    "native_under_bridges" => ("bridge", 120.0),
+                    _ => continue,
+                };
+                for bm in &c.markers {
+                    let (Some(gx), Some(gy)) = (bm.x, bm.y) else { continue };
+                    let Some(mk) = nearest_marker_key(markers, categories, kind, gx, gy, radius) else { continue };
+                    for h in stunt_stat_ids(bm) {
+                        add(h, mk.clone());
+                    }
+                }
+            }
+        }
+
         // 2. Coordinate-verified native hash bridge (exact game-file coords -> nearest Open GTA 6 Map pin)
         for &(tag, rel) in BRIDGE_FILES {
             let Some(bytes) = fetch_bridge_json(client, cache_dir, rel) else {
@@ -819,6 +934,29 @@ impl SaveBridge {
             }
         }
 
+        // A card exists once, but the map can list it at several community-reported spots:
+        // a hash that marks one pin of a card marks every pin of that card.
+        let card_name = |k: &str| {
+            markers
+                .iter()
+                .find(|m| m.key == k && categories[m.cat_idx].key == "card")
+                .map(|m| card_identity(&m.name))
+        };
+        let mut by_card: HashMap<String, Vec<String>> = HashMap::new();
+        for m in markers.iter().filter(|m| categories[m.cat_idx].key == "card") {
+            by_card.entry(card_identity(&m.name)).or_default().push(m.key.clone());
+        }
+        for keys in bridge.hash_to_keys.values_mut() {
+            let names: Vec<String> = keys.iter().filter_map(|k| card_name(k)).collect();
+            for n in names {
+                for k in by_card.get(&n).into_iter().flatten() {
+                    if !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+        }
+
         bridge
     }
 
@@ -835,11 +973,16 @@ impl SaveBridge {
     }
 
     pub fn match_save(&self, save: &DecodedSaveCollectibles) -> HashSet<String> {
-        // Only collectible hashes map 1:1 to pins. Discovery locations, cleared gang
-        // operations and discovered vehicle models use internal ids with no clean
-        // title/JOAAT formula against Open GTA 6 Map pins (verified against a real
-        // autosave), so they surface as summary counts instead of pin matches.
-        self.match_hashes(save.unique_found.iter().chain(save.infinite_found.iter()))
+        // Robberies, stunts and cleared gang operations map to pins through the hash database
+        // and jeanropke stat ids; discovery locations and vehicles stay as summary counts.
+        self.match_hashes(
+            save.unique_found
+                .iter()
+                .chain(&save.infinite_found)
+                .chain(&save.robbed)
+                .chain(&save.stunts_done)
+                .chain(&save.gang_cleared),
+        )
     }
 }
 
@@ -892,6 +1035,80 @@ fn extract_prefixed_hex(shot: Option<&Value>, prefix: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Trailing 8-hex ids of a stunt marker key and its checklist item keys
+/// (`native_under_bridges_48821fc4`, `stunt_challenge_32417154`).
+fn stunt_stat_ids(bm: &BridgeMarker) -> Vec<u32> {
+    let mut keys = vec![bm.key.as_str()];
+    if let Some(list) = bm.checklist.as_ref().and_then(Value::as_array) {
+        for ch in list {
+            for it in ch.get("items").and_then(Value::as_array).into_iter().flatten() {
+                keys.extend(it.get("key").and_then(Value::as_str));
+            }
+        }
+    }
+    keys.iter()
+        .filter_map(|k| k.rsplit('_').next())
+        .filter(|t| t.len() == 8)
+        .filter_map(|t| u32::from_str_radix(t, 16).ok())
+        .collect()
+}
+
+/// (hex id column, text column) rows of a hash-database TSV.
+fn tsv_pairs(tsv: &[u8], id_col: &str, text_col: &str) -> Vec<(u32, String)> {
+    let text = String::from_utf8_lossy(tsv);
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let (Some(ic), Some(tc)) = (header.iter().position(|h| *h == id_col), header.iter().position(|h| *h == text_col)) else {
+        return Vec::new();
+    };
+    lines
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            Some((u32::from_str_radix(f.get(ic)?, 16).ok()?, f.get(tc)?.to_string()))
+        })
+        .collect()
+}
+
+/// "Delights card: Vicki (Standard)" and "Delights card: Vicki" are the same card.
+fn card_identity(name: &str) -> String {
+    name_key(name.trim_end_matches(" (Standard)"))
+}
+
+fn name_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Pins of `kinds` whose name equals `name` (ignoring case/punctuation), or with `allow_prefix`
+/// ends in `: <name>` ("Criminals: Walker Farm").
+fn markers_named(markers: &[Marker], categories: &[Category], kinds: &[&str], name: &str, allow_prefix: bool) -> Vec<String> {
+    let want = name_key(name);
+    if want.is_empty() {
+        return Vec::new();
+    }
+    markers
+        .iter()
+        .filter(|m| kinds.contains(&categories[m.cat_idx].key.as_str()))
+        .filter(|m| {
+            name_key(&m.name) == want
+                || (allow_prefix && m.name.rsplit_once(": ").is_some_and(|(_, tail)| name_key(tail) == want))
+        })
+        .map(|m| m.key.clone())
+        .collect()
+}
+
+/// `{"cards": {"<hex>": {"wx": f, "wy": f, ...}}}` -> (hash, x, y); entries without coords are skipped.
+fn parse_card_map(bytes: &[u8]) -> Vec<(u32, f64, f64)> {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    let Some(cards) = v.get("cards").and_then(Value::as_object) else { return Vec::new() };
+    cards
+        .iter()
+        .filter_map(|(k, c)| {
+            let h = u32::from_str_radix(k, 16).ok()?;
+            Some((h, c.get("wx")?.as_f64()?, c.get("wy")?.as_f64()?))
+        })
+        .collect()
 }
 
 /// Derive candidate `collectiblecards<team><player><color>` JOAAT hashes from a native card key
@@ -975,6 +1192,39 @@ mod tests {
         assert_eq!(joaat("collectiblecardspoundersmeasedeepred"), 0x305e_a4a2);
         assert_eq!(joaat("pinkflamingoslocation101a"), 0x3276_d786);
         assert_eq!(joaat("collectiblelibrarybook002"), 0x9cf8_524f);
+    }
+
+    #[test]
+    fn read_stats_collects_story_robberies_and_stunts_only() {
+        // Columns index into the hash lists; row 0 robbed (story), 1 stunt (story),
+        // 2 robbed with value 0, 3 robbed in another scope.
+        let stats = serde_json::json!({
+            "$0x50983a95": ["0x3cc7fbb1", "0x9164bfef"],
+            "$0x592f1d24": ["0x0179139d", "0x00f581fb", "0x02ac6134"],
+            "$0xe93457ea": ["0x5b5eeffe", "0x11111111"],
+            "$0xaaaaaaaa": {
+                "$0x92f37a48": {"$data": [0, 1, 0, 0]},
+                "$0x4d20ff5b": {"$data": [0, 1, 2, 2]},
+                "$0x46be9d78": {"$data": [0, 0, 0, 1]},
+                "$0x450ce2f0": {"$data": [1, 3, 0, 1]},
+            },
+        });
+        let mut out = DecodedSaveCollectibles::default();
+        read_stats(&stats, &mut out);
+        assert_eq!(out.robbed, HashSet::from([0x0179_139D]));
+        assert_eq!(out.stunts_done, HashSet::from([0x00F5_81FB]));
+    }
+
+    #[test]
+    fn card_identity_treats_standard_as_plain_but_keeps_other_variants() {
+        assert_eq!(card_identity("Delights card: Vicki (Standard)"), card_identity("Delights card: Vicki"));
+        assert_ne!(card_identity("Delights card: Vicki (Gold)"), card_identity("Delights card: Vicki"));
+    }
+
+    #[test]
+    fn parse_card_map_reads_hash_and_world_coords() {
+        let j = br#"{"cards":{"20440a6a":{"setName":"Delights","label":"Vicki","wx":-1841,"wy":-2043},"61928faa":{"wx":null,"wy":null}}}"#;
+        assert_eq!(parse_card_map(j), vec![(0x2044_0A6A, -1841.0, -2043.0)]);
     }
 
     #[test]
