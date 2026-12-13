@@ -24,7 +24,7 @@ Small native Windows companion map (~850 KB single `.exe`, written in Rust with 
 
 Pin counts come from the current Open GTA 6 Map dataset as the app builds it: 64 categories and 8,786 pins. Refreshing the dataset with the Refresh button changes the counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
 
-Collectibles auto-sync from your ASAV save and from live game RAM while you play. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights also sync from save stats. Everything else is tracked by clicking a pin to mark it found (or unfound). Found state saves to `progress.json`.
+Collectibles auto-sync from your ASAV save and from live game RAM while you play. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights also sync from save stats. You track everything else by clicking a pin to mark it found (or unfound). Found state saves to `progress.json`.
 
 <details>
 <summary>Collectibles (4,226 pins)</summary>
