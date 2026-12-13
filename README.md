@@ -1,3 +1,5 @@
+<p align="center"><a href="assets/app.png"><img src="assets/app.png" alt="GTAVIMap icon" width="128" height="128"></a></p>
+
 # GTAVIMap Native
 
 Small native Windows companion map (~850 KB single `.exe`, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity. It renders on the CPU (0 MB dedicated GPU VRAM, around 26 to 40 MB of RAM) so you can `Alt+Tab` to it on 8 GB GPUs without triggering VRAM spillover.

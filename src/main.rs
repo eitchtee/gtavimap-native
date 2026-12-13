@@ -1870,7 +1870,7 @@ fn main() {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: ptr::null_mut(),
+        hIcon: unsafe { LoadIconW(hinst, 1 as _) }, // resource 1 from app.rc
         hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
         hbrBackground: ptr::null_mut(),
         lpszMenuName: ptr::null(),
