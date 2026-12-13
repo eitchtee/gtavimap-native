@@ -41,6 +41,8 @@ const BRIDGE_FILES: &[(&str, &str)] = &[
 const CARD_MAP_HOST: &str = "raw.githubusercontent.com";
 const CARD_MAP_PATH: &str = "/Matotoru/LootGoblinTracker/main/vendor/gta6-weapons-data/card_map.json";
 const CARD_MAP_REL: &str = "lootgoblin/card_map.json";
+const WEAPONS_PATH: &str = "/Matotoru/LootGoblinTracker/main/vendor/gta6-weapons-data/unique_weapons.json";
+const WEAPONS_REL: &str = "lootgoblin/unique_weapons.json";
 
 // Save keys and stat ids named by NotHGM/gta6-hash-database (MIT).
 const SEC_STATS: &str = "$0x0635cbd9";
@@ -791,6 +793,15 @@ impl SaveBridge {
             }
         }
 
+        // 1b'. LootGoblinTracker unique weapons: owned weapon-kit hash (from the VISE mod) -> pin id.
+        if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH) {
+            for (h, id) in parse_weapon_kits(&bytes) {
+                if markers.iter().any(|m| m.key == id) {
+                    add(h, id);
+                }
+            }
+        }
+
         // 1c. Robberies and gang operations: save ids -> names (hash database) -> pins with that name.
         if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1) {
             for (id, label) in tsv_pairs(&tsv, "id", "label") {
@@ -1098,6 +1109,18 @@ fn markers_named(markers: &[Marker], categories: &[Category], kinds: &[&str], na
         .collect()
 }
 
+/// `[{"id": "unique-weapon-001", "kitHash": "639ca278", ...}]` -> (kit hash, pin id).
+fn parse_weapon_kits(bytes: &[u8]) -> Vec<(u32, String)> {
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|w| {
+            let h = u32::from_str_radix(w.get("kitHash")?.as_str()?.trim_start_matches("0x"), 16).ok()?;
+            Some((h, w.get("id")?.as_str()?.to_string()))
+        })
+        .collect()
+}
+
 /// `{"cards": {"<hex>": {"wx": f, "wy": f, ...}}}` -> (hash, x, y); entries without coords are skipped.
 fn parse_card_map(bytes: &[u8]) -> Vec<(u32, f64, f64)> {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
@@ -1219,6 +1242,12 @@ mod tests {
     fn card_identity_treats_standard_as_plain_but_keeps_other_variants() {
         assert_eq!(card_identity("Delights card: Vicki (Standard)"), card_identity("Delights card: Vicki"));
         assert_ne!(card_identity("Delights card: Vicki (Gold)"), card_identity("Delights card: Vicki"));
+    }
+
+    #[test]
+    fn parse_weapon_kits_reads_kit_hash_and_pin_id() {
+        let file = br#"[{"id":"unique-weapon-001","kitHash":"639ca278"},{"id":"weapon-spawn-001"}]"#;
+        assert_eq!(parse_weapon_kits(file), vec![(0x639C_A278, "unique-weapon-001".to_string())]);
     }
 
     #[test]

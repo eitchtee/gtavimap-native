@@ -1,7 +1,8 @@
 --!strict
 -- GTAVIMap sync for VISE v0.4.x (GTA VI 1.0.2.1). Read-only: it only reads game stats.
 -- Reads the per-location completion stats for robberies, stunt jumps / knife flights /
--- under-the-bridge flights and gang operations, and stores the ids that are done in
+-- under-the-bridge flights and gang operations, and which unique weapons the player owns
+-- (inventory queries, as LootGoblinTracker does), and stores the ids that are done in
 -- scripts/.data/gtavimap_sync.json ("done_json"). GTAVIMap maps each id to its pin.
 --
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\).
@@ -96,17 +97,66 @@ local GANGS: { number } = {
     0xC6168629, 0xCA5C31E9, 0xCBC14F15, 0xD07A0139, 0xD8E66F3B, 0xDFBBA237, 0xE1BE0096, 0xE6902700,
     0xF7CAB3C1, 0xFB08EB6E,
 }
--- { base, item, scope, id reported to GTAVIMap }
+-- Unique weapon kit hashes (LootGoblinTracker weaponkit_map.json, from Save Garage itemcatalog).
+local WEAPON_KITS: { number } = {
+    0x0094BE96, 0x00E292B5, 0x017F9FED, 0x02679E44, 0x026F10C5, 0x0369E5C7, 0x0616263A, 0x0A9F3C6B,
+    0x0BFAB262, 0x0CB1AC53, 0x0D6F81AE, 0x0DCC553C, 0x0EB9AEDE, 0x11A1B24A, 0x1CDB2CBB, 0x1D0118BB,
+    0x1EAC0CE3, 0x1FFF4D15, 0x20F85842, 0x21C5830F, 0x24708D4A, 0x2734929A, 0x2C65966E, 0x2D4B3165,
+    0x2F1C94E7, 0x3761EB13, 0x38065D83, 0x3A6BBCFC, 0x4024A027, 0x4B76ED28, 0x4B9FC780, 0x4C727943,
+    0x4CD636AC, 0x4E1CCD51, 0x50B817D4, 0x50F88A6E, 0x51D3A2E9, 0x520E3438, 0x53371ED1, 0x555E2464,
+    0x56D31B70, 0x599A84FE, 0x5A297B68, 0x5E50E4E2, 0x5F754AA1, 0x60DAF863, 0x619A96E0, 0x62DD0D81,
+    0x639CA278, 0x64572C77, 0x64C5A615, 0x65761B58, 0x6856D78E, 0x6980D289, 0x6DBBEA37, 0x6E8770BA,
+    0x6FF3DB61, 0x70C4D65D, 0x71500633, 0x71CE2F14, 0x73196453, 0x7334A196, 0x79E5735B, 0x7AC01354,
+    0x80CDCB78, 0x811509A3, 0x818F19BC, 0x83C4ECC5, 0x879291FC, 0x8AF6ECB7, 0x8BE3AA44, 0x8D73E454,
+    0x92AC39DC, 0x95587C52, 0x95CE7B6C, 0x97E22C2F, 0x9B775A81, 0x9BA43839, 0x9C1BF672, 0x9D09B5D0,
+    0x9D587F85, 0x9DA186B7, 0x9E7557A0, 0x9F65ABB0, 0xA0BB0FA6, 0xA634A68B, 0xA8151FF9, 0xA9D4522F,
+    0xAB657CD9, 0xB042CA80, 0xB1AC303B, 0xB45B016E, 0xB8C92E0F, 0xC40F3EC4, 0xC487DB86, 0xC8DB537A,
+    0xCFE4614A, 0xD127A8DF, 0xD1F59B29, 0xD6587A06, 0xD6856F41, 0xD7979F08, 0xD93F5080, 0xDA248785,
+    0xDAE3171D, 0xDB02C2BC, 0xDBCADD80, 0xDD6A1FB3, 0xE0FB4976, 0xE2D331AF, 0xE2E00556, 0xE467D276,
+    0xE4E24E72, 0xE60B1C1F, 0xE6E3A4E2, 0xE7A27CDF, 0xE96513DC, 0xEC0BDC6A, 0xEC552A26, 0xF1652289,
+    0xF2ABAE5D, 0xF71DD6DE, 0xF7D3F9B2, 0xF80BFC1E, 0xF823D5F4, 0xFA45F3CF, 0xFC3C459D, 0xFE7650AC,
+    0xFFB3151D,
+}
+-- { base, item, scope, id reported to GTAVIMap }; base 0 = weapon kit, item = kit hash
 local WATCH: { { number } } = {}
 for _, id in ROBBERIES do table.insert(WATCH, { STAT_ROBBED, id, STORY, id }) end
 for _, id in STUNTS do table.insert(WATCH, { STAT_COMPLETION, id, STORY, id }) end
 for _, id in GANGS do table.insert(WATCH, { STAT_GANG_CLEARED, 0, id, id }) end
+for _, id in WEAPON_KITS do table.insert(WATCH, { 0, id, 0, id }) end
 
 local sid = buffer.create(12)
 local out = buffer.create(8)
 local cursor = 1
 local sweep: { [number]: boolean } = {}
 local last_json = vise.storage.get("done_json")
+
+local inventories: { number } = {}
+
+-- Active ped plus the per-character inventories (Jason / Lucia), refreshed each sweep.
+local function refresh_inventories(ped: string)
+    inventories = {}
+    local function push(ok: boolean, id: any)
+        -- Ids are unsigned handles (the player's is 0xC0000002); 0 and 0xFFFFFFFF mean none.
+        if ok and type(id) == "number" and id ~= 0 and id ~= 0xFFFFFFFF and not table.find(inventories, id) then
+            table.insert(inventories, id)
+        end
+    end
+    push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED", "h->u32", ped))
+    for ch = 0, 2 do
+        push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_CHARACTER_INVENTORY_ID", "i32->u32", ch))
+    end
+end
+
+local function owns_kit(ped: string, kit: number): boolean
+    for _, inv in inventories do
+        local ok, n = pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID", "u32,u32,i32->i32", inv, kit, 0)
+        if ok and type(n) == "number" and n > 0 then
+            return true
+        end
+    end
+    local ok, has = pcall(vise.native.call, "WEAPON::HAS_PED_GOT_WEAPON", "h,u32,i32,i32->b", ped, kit, 0, 0)
+    return ok and has == true
+end
 
 local function read_done(w: { number }): boolean?
     buffer.writeu32(sid, 0, w[1])
@@ -134,7 +184,7 @@ local function finish_sweep()
     if json ~= last_json then
         last_json = json
         vise.storage.set("done_json", json)
-        vise.log(string.format("gtavimap_sync: %d robberies/stunts/gang ops done", #ids))
+        vise.log(string.format("gtavimap_sync: %d robberies/stunts/gang ops/weapons done", #ids))
     end
     sweep = {}
 end
@@ -148,9 +198,13 @@ vise.on_tick(function()
         cursor, sweep = 1, {} -- not in play (menu / loading): restart the sweep once back
         return
     end
+    if cursor == 1 then
+        refresh_inventories(ped)
+    end
     for _ = 1, READS_PER_TICK do
         local w = WATCH[cursor]
-        if read_done(w) then
+        local done = if w[1] == 0 then owns_kit(ped, w[2]) else read_done(w)
+        if done then
             sweep[w[4]] = true
         end
         cursor += 1
@@ -162,4 +216,4 @@ vise.on_tick(function()
     end
 end)
 
-vise.log(string.format("gtavimap_sync: loaded, watching %d stats", #WATCH))
+vise.log(string.format("gtavimap_sync: loaded, watching %d stats/weapons", #WATCH))

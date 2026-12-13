@@ -76,7 +76,7 @@ pub struct LiveTracker {
     last_save_scan: Instant,
     last_collectible_scan: Instant,
     mod_file_mtime: Option<SystemTime>,
-    /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops).
+    /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
     vtable_kind: HashMap<u64, u8>,
