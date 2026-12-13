@@ -1861,7 +1861,7 @@ fn main() {
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
 
     let class_name = to_wide("GTAVIMapNativeClass");
-    let title = to_wide("GTA VI Collectible Tracker (0 MB VRAM)");
+    let title = to_wide("GTA VI Collectible Tracker");
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
 
     let wc = WNDCLASSW {
