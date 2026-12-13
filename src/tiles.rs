@@ -22,15 +22,18 @@ const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
 /// maximized view really holds that many tiles.
 const MAX_MEM_TILES: usize = 320;
 /// Floor for the live tile budget, so a mostly off-world or tiny view still
-/// keeps a small working set warm.
-const MIN_MEM_TILES: usize = 48;
+/// keeps a small working set warm. At full zoom-out the whole map is one
+/// tile; sixteen tiles (about 4 MB) still covers the parent chain a zoom
+/// back in would walk through.
+const MIN_MEM_TILES: usize = 16;
 /// Pending tile requests; must exceed the largest visible tile count too,
 /// or queued tiles get dropped and re-requested on every repaint.
 const TILE_QUEUE_MAX: usize = 512;
 const MAX_MEM_SHOTS: usize = 32;
-/// Decoded screenshots share an 8 MB byte budget; sizes vary with each
-/// image, so a count-only cap could hold far more than intended.
-const MAX_SHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Decoded screenshots share a 4 MB byte budget; sizes vary with each
+/// image, so a count-only cap could hold far more than intended. Evicted
+/// shots re-decode from the disk WebP cache on the next hover.
+const MAX_SHOT_BYTES: usize = 4 * 1024 * 1024;
 const WORKER_THREADS: usize = 4;
 const SHOT_WORKERS: usize = 4;
 /// Tooltip previews render <= 360px wide; downscaling on decode plus the
@@ -39,9 +42,10 @@ const MAX_SHOT_PREVIEW_W: u32 = 360;
 
 /// Tile budget for a view showing `visible` tiles: the visible set, plus
 /// room for the parent tiles used as fallbacks while children load
-/// (about a quarter of the child count) and a small pan margin.
+/// (about a quarter of the child count) and a small pan margin (at least
+/// eight tiles, so a one-tile view still has somewhere to pan into).
 fn tile_budget_for_visible(visible: usize) -> usize {
-    (visible + visible / 4 + 32).clamp(MIN_MEM_TILES, MAX_MEM_TILES)
+    (visible + (visible / 4).max(8)).clamp(MIN_MEM_TILES, MAX_MEM_TILES)
 }
 
 /// Evict least recently used tiles until the cache fits `budget`.
@@ -594,7 +598,9 @@ mod tests {
         }
         // A small window showing roughly 30 tiles budgets far under the
         // ceiling instead of retaining the full 320-tile working set.
-        assert!(tile_budget_for_visible(30) <= 80);
+        assert!(tile_budget_for_visible(30) <= 48);
+        // Full zoom-out shows one tile and sits on the floor.
+        assert_eq!(tile_budget_for_visible(1), MIN_MEM_TILES);
         assert_eq!(tile_budget_for_visible(300), MAX_MEM_TILES);
     }
 
