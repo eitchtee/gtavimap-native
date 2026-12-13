@@ -63,6 +63,19 @@ pub struct MapData {
     pub markers: Vec<Marker>,
 }
 
+/// Hard cap on user-dropped pins so Shift+Right-Click spam cannot bloat progress.json.
+pub const MAX_CUSTOM_PINS: usize = 64;
+
+/// A user-dropped pin (Shift+Right-Click). Pins in order also form the route
+/// polyline whose total length is shown on the map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomPin {
+    pub u: f64,
+    pub v: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProgress {
     pub collected: HashSet<String>,
@@ -79,6 +92,9 @@ pub struct UserProgress {
     pub zoom: Option<f64>,
     #[serde(default)]
     pub seen_follow_tip: bool,
+    /// User pins; missing in progress.json files from before v0.4.0.
+    #[serde(default)]
+    pub custom_pins: Vec<CustomPin>,
 }
 
 impl Default for UserProgress {
@@ -92,6 +108,7 @@ impl Default for UserProgress {
             center_v: None,
             zoom: None,
             seen_follow_tip: false,
+            custom_pins: Vec::new(),
         }
     }
 }
@@ -563,6 +580,89 @@ fn snap_to_rpf_coords(client: &HttpClient, cache_dir: &Path, data: &mut MapData)
     }
 }
 
+/// Parent kinds split into per-`type` subcategories (see `split_subcategory`).
+pub const SPLIT_PARENTS: &[&str] = &["weapon", "other", "vehicle", "gang"];
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for word in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Split overloaded Open GTA 6 Map kinds by their per-location `type`.
+/// Returns `(category_key, display_name)` for a split subcategory, or None to
+/// keep the location in its parent kind category.
+/// Split keys are `{parent}-{slug}` (weapon: `weapon-unique` / `weapon-pickup`,
+/// vehicle: `vehicle-request` / `vehicle-spawn`, gang: `gang-compound`,
+/// other: `other-{type-slug}`), which `migrate_enabled_categories` relies on.
+fn split_subcategory(kind: &str, item_type: &str) -> Option<(String, String)> {
+    let t = item_type.trim();
+    match (kind, t) {
+        ("weapon", "Unique Weapon") => Some(("weapon-unique".into(), "Unique weapons".into())),
+        ("weapon", "Weapon pickup") => Some(("weapon-pickup".into(), "Weapon pickups".into())),
+        ("vehicle", "Vehicle request") => {
+            Some(("vehicle-request".into(), "Vehicle requests".into()))
+        }
+        ("vehicle", "Vehicle spawn") => Some(("vehicle-spawn".into(), "Vehicle spawns".into())),
+        ("gang", "Gang compound") => Some(("gang-compound".into(), "Gang compounds".into())),
+        ("other", t) if !t.is_empty() => Some((format!("other-{}", slugify(t)), t.to_string())),
+        _ => None,
+    }
+}
+
+/// Keep saved `enabled_categories` working across the v0.4.0 category splits:
+/// a legacy parent key (`weapon`, `other`, `vehicle`, `gang`) expands to the
+/// parent category (if it still exists, e.g. standout `vehicle`) plus every
+/// `{parent}-*` subcategory; keys that still exist are kept as-is, unknown
+/// keys are dropped. A user who later toggles a single subcategory saves only
+/// that subcategory key, so the expansion never re-fires.
+pub fn migrate_enabled_categories(
+    enabled: &HashSet<String>,
+    categories: &[Category],
+) -> HashSet<String> {
+    let valid: HashSet<&str> = categories.iter().map(|c| c.key.as_str()).collect();
+    let mut out: HashSet<String> = enabled
+        .iter()
+        .filter(|k| valid.contains(k.as_str()))
+        .cloned()
+        .collect();
+    for key in enabled {
+        if SPLIT_PARENTS.contains(&key.as_str()) {
+            let prefix = format!("{key}-");
+            for c in categories {
+                if c.key == *key || c.key.starts_with(&prefix) {
+                    out.insert(c.key.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Permanent / repeatable infrastructure that stays visible even when found
+/// markers are hidden (`Hide Found`): every Places category (safehouses,
+/// shops incl. ATMs/gas/mod shops, transport, hospitals, ...) plus repeatable
+/// service/activity subcategories outside Places.
+pub fn is_permanent_category(cat: &Category) -> bool {
+    cat.group == "Places"
+        || matches!(
+            cat.key.as_str(),
+            "other-car-dealership"
+                | "other-car-meet"
+                | "other-armor-spawn"
+                | "vehicle-spawn"
+                | "fence"
+        )
+}
+
 fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
     let mut data = MapData::default();
     let mut cat_map: HashMap<String, usize> = HashMap::new();
@@ -597,23 +697,46 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             continue;
         }
 
-        let cat_idx = if let Some(&idx) = cat_map.get(&loc.kind) {
+        // Split overloaded kinds (weapon/other/vehicle/gang) into per-type subcategories.
+        let split = split_subcategory(&loc.kind, &loc.item_type);
+        let wanted_key = split
+            .as_ref()
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| loc.kind.clone());
+        let cat_idx = if let Some(&idx) = cat_map.get(&wanted_key) {
             idx
         } else {
             let idx = data.categories.len();
-            let (pays_money, reward, unlock_note) = category_meta(&loc.kind, "Other");
+            // Inherit group/colour/collectible from the parent kind category when present.
+            let (group, color_rgb, collectible) = cat_map
+                .get(&loc.kind)
+                .map(|&pi| {
+                    let p = &data.categories[pi];
+                    (p.group.clone(), p.color_rgb, p.collectible)
+                })
+                .unwrap_or_else(|| ("Other".to_string(), 0xBDB2FF, false));
+            let (pays_money, reward, unlock_note) = category_meta(&loc.kind, &group);
+            let reward = if wanted_key == "weapon-unique" {
+                "No cash — unique weapon (often looted from gang operations)"
+            } else {
+                reward
+            };
+            let name = split
+                .as_ref()
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| loc.kind.clone());
             data.categories.push(Category {
-                key: loc.kind.clone(),
-                name: loc.kind.clone(),
-                group: "Other".into(),
-                collectible: false,
+                key: wanted_key.clone(),
+                name,
+                group,
+                collectible,
                 pays_money,
                 reward,
                 unlock_note,
-                color_rgb: 0xBDB2FF,
+                color_rgb,
                 marker_indices: Vec::new(),
             });
-            cat_map.insert(loc.kind.clone(), idx);
+            cat_map.insert(wanted_key, idx);
             idx
         };
 
@@ -816,6 +939,121 @@ mod tests {
         // Card inside yellow toolbox is flagged as RNG loot container.
         assert!(data.markers[2].rng_warning);
         assert!(!data.markers[0].rng_warning);
+    }
+
+    fn raw_loc(id: &str, kind: &str, item_type: &str) -> RawLocation {
+        RawLocation {
+            id: id.into(),
+            kind: kind.into(),
+            x: 451.5,
+            y: 682.0,
+            name: String::new(),
+            item_type: item_type.into(),
+            description: String::new(),
+            area: String::new(),
+            region: String::new(),
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn build_map_data_splits_weapon_other_and_vehicle_by_type() {
+        let kinds = vec![
+            RawKind { key: "weapon".into(), name: "Weapon pickups".into(), colour: "#aaaaaa".into(), group: "Crime".into() },
+            RawKind { key: "other".into(), name: "Other".into(), colour: "#bbbbbb".into(), group: "Other".into() },
+            RawKind { key: "vehicle".into(), name: "Standout vehicles".into(), colour: "#cccccc".into(), group: "Collectibles".into() },
+        ];
+        let locs = vec![
+            raw_loc("unique-weapon-001", "weapon", "Unique Weapon"),
+            raw_loc("weapon-spawn-001", "weapon", "Weapon pickup"),
+            raw_loc("wyman-car-001", "other", "Wyman Car"),
+            raw_loc("shipwreck-001", "other", "Shipwreck"),
+            raw_loc("car-meet-001", "other", "Car Meet"),
+            raw_loc("vehicle-standout-1", "vehicle", "Standout vehicle"),
+            raw_loc("vehicle-request-001", "vehicle", "Vehicle request"),
+            raw_loc("vehicle-spawn-001", "vehicle", "Vehicle spawn"),
+            // Unsplit kind/type combo stays in its parent category.
+            raw_loc("vehicle-standout-2", "vehicle", "Standout vehicle"),
+        ];
+        let data = build_map_data(&kinds, &locs);
+        let keys: HashSet<&str> = data.categories.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            HashSet::from([
+                "weapon-unique", "weapon-pickup", "other-wyman-car", "other-shipwreck",
+                "other-car-meet", "vehicle", "vehicle-request", "vehicle-spawn",
+            ])
+        );
+        let by_key = |k: &str| data.categories.iter().find(|c| c.key == k).unwrap();
+        assert_eq!(by_key("weapon-unique").name, "Unique weapons");
+        assert_eq!(by_key("weapon-unique").marker_indices.len(), 1);
+        assert_eq!(by_key("weapon-pickup").marker_indices.len(), 1);
+        assert_eq!(by_key("vehicle").marker_indices.len(), 2);
+        assert!(by_key("vehicle-request").collectible); // inherits Collectibles group
+        assert!(!by_key("other-wyman-car").collectible);
+        // No marker was lost in the split.
+        assert_eq!(data.markers.len(), locs.len());
+        assert_eq!(
+            data.categories.iter().map(|c| c.marker_indices.len()).sum::<usize>(),
+            locs.len()
+        );
+
+        // Legacy progress.json values expand to every subcategory of their parent.
+        let legacy: HashSet<String> = HashSet::from(["weapon".into(), "other".into(), "vehicle".into(), "gone".into()]);
+        let migrated = migrate_enabled_categories(&legacy, &data.categories);
+        assert_eq!(
+            migrated,
+            HashSet::from([
+                "weapon-unique".to_string(), "weapon-pickup".into(),
+                "other-wyman-car".into(), "other-shipwreck".into(), "other-car-meet".into(),
+                "vehicle".into(), "vehicle-request".into(), "vehicle-spawn".into(),
+            ])
+        );
+        // After migration the saved set holds subcategory keys only, so a later
+        // manual toggle of one subcategory is not re-expanded.
+        let only_pickup: HashSet<String> = HashSet::from(["weapon-pickup".into()]);
+        assert_eq!(migrate_enabled_categories(&only_pickup, &data.categories), only_pickup);
+    }
+
+    #[test]
+    fn permanent_guard_covers_places_and_repeatable_services_only() {
+        let cat = |key: &str, group: &str| Category {
+            key: key.into(),
+            name: key.into(),
+            group: group.into(),
+            collectible: false,
+            pays_money: false,
+            reward: "",
+            unlock_note: "",
+            color_rgb: 0,
+            marker_indices: Vec::new(),
+        };
+        assert!(is_permanent_category(&cat("safehouse", "Places"))); // safehouses/garages
+        assert!(is_permanent_category(&cat("shop", "Places"))); // ATMs, gas, mod shops
+        assert!(is_permanent_category(&cat("civic", "Places"))); // hospitals
+        assert!(is_permanent_category(&cat("other-car-dealership", "Other")));
+        assert!(is_permanent_category(&cat("vehicle-spawn", "Collectibles")));
+        assert!(!is_permanent_category(&cat("card", "Collectibles")));
+        assert!(!is_permanent_category(&cat("flamingo", "Collectibles")));
+        assert!(!is_permanent_category(&cat("other-wyman-car", "Other")));
+        assert!(!is_permanent_category(&cat("bank", "Crime"))); // robbery vaults, not service banks
+    }
+
+    #[test]
+    fn progress_without_custom_pins_still_loads_and_round_trips() {
+        // progress.json written before v0.4.0 has no custom_pins field.
+        let old = r#"{"collected":["a"],"enabled_categories":["card"],"hide_collected":true}"#;
+        let p: UserProgress = serde_json::from_str(old).expect("legacy progress parses");
+        assert!(p.custom_pins.is_empty());
+        assert!(p.collected.contains("a"));
+
+        let mut p2 = UserProgress::default();
+        p2.custom_pins.push(CustomPin { u: 0.25, v: 0.75, label: "Pin 1".into() });
+        let json = serde_json::to_string(&p2).expect("serialize");
+        let back: UserProgress = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.custom_pins.len(), 1);
+        assert_eq!(back.custom_pins[0].label, "Pin 1");
+        assert!((back.custom_pins[0].u - 0.25).abs() < 1e-12);
     }
 
     #[test]

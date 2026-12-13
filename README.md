@@ -10,7 +10,10 @@ Small native Windows companion map (~850 KB single `.exe`, written in Rust with 
 - Fetches high-zoom Day and Night map tiles and the [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached locally in `cache/`), snaps collectible pins 1-to-1 to exact RPF native coordinates where available, moves RNG yellow-box card pins into Yellow loot boxes, and merges duplicate same-card pins within 30 m.
 - Shows wrapped descriptions, CPU-decoded `.webp` hover screenshots (4 parallel workers, 360 px downscale, cursor-proximity prefetch, 32-image LRU RAM cap + local disk cache), `$` cash/drug markers, RNG container warnings, and chapter/tool lock notes.
 - Attaches read-only to `larp.exe` or `vodka.exe` (`ReadProcessMemory`, leaving game executables and your shader cache untouched) using `logs/play.log` or a direct PE memory scan when no `play.log` is present. Decodes live player position and heading (verified on build `1.0.2.1`), auto-enables `Follow (G)` once per session, shows distance to hovered pins, and polls `CCollectableManager` every 1.5 s to auto-mark collected items live. Falls back to reading your latest `ASAV` save when the game is closed.
-- Click markers to toggle found state (saved atomically to `progress.json` next to `GTAVIMap.exe`).
+- Click markers to toggle found state (saved atomically to `progress.json` next to `GTAVIMap.exe`). Permanent places (safehouses, shops, ATMs, hospitals, ...) stay visible under Hide Found.
+- Syncs your latest `ASAV` save offline: collectibles, hideout luxury watches, completion %, and discovered locations / cleared gang operations / discovered vehicles counts.
+- Weapon, vehicle, gang and `Other` pins are split by subtype (unique weapons vs pickups, vehicle requests/spawns, Wyman cars, shipwrecks, car meets, ...); saved category toggles from older versions carry over.
+- Live 250-point breadcrumb trail (`T`, `Shift+T` clears), nearest-uncollected jump (`N`), and custom pins with a route-distance line (`Shift` + right-click drops a pin, `X` clears).
 - Hotkeys: search (`F`), solo category (right-click), hide found (`H`), toggle Day/Night (`D`), follow player (`G`), collapse sidebar (`Tab`).
 
 ## Build

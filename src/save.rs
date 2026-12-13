@@ -40,6 +40,12 @@ const BRIDGE_FILES: &[(&str, &str)] = &[
 
 /// CodeSaveBlock section containing UniqueCollectibles (0xbc515b02) and InfiniteCollectibles (0xa474d047).
 const SEC_COLLECTIBLES: &str = "$0xe4fcc5fa";
+/// Discovery FlagState section (`StateFlags & 0x80`): robbery / gang locations seen.
+const SEC_DISCOVERY: &str = "940e954d";
+/// Enterprises section (`Status & 0x800`): gang operations cleared.
+const SEC_ENTERPRISES: &str = "dee848ca";
+/// DiscoverableMemoryData section (type 3 = vehicles, `Flags & 1`): vehicles discovered.
+const SEC_DISCOVERABLE: &str = "dbf71c51";
 const TBL_UNIQUE: &str = "$0xbc515b02";
 const TBL_INFINITE: &str = "$0xa474d047";
 const COL_KEYS: &str = "$0x2c99b768";
@@ -58,8 +64,35 @@ pub struct DecodedSaveCollectibles {
     /// JOAAT hashes (unsigned u32) with non-zero stateFlags in InfiniteCollectibles.
     pub infinite_found: HashSet<u32>,
     /// Completion percentage from ASAV header offset 0x158.
-    #[allow(dead_code)]
     pub completion_pct: f32,
+    /// Discovery location hashes (FlagState `Name`, `StateFlags & 0x80`): robbery / gang locations seen.
+    pub discovery_found: HashSet<u32>,
+    /// Cleared gang-operation hashes (Enterprises `Id`, `Status & 0x800`).
+    pub gang_cleared: HashSet<u32>,
+    /// Discovered vehicle hashes (DiscoverableType 3, `Flags & 1`).
+    pub discovered_vehicles: HashSet<u32>,
+}
+
+/// Counts surfaced in the UI even where a hash has no 1:1 map pin.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SaveSummary {
+    pub completion_pct: f32,
+    pub discovery_count: usize,
+    pub gang_cleared_count: usize,
+    pub discovered_vehicles_count: usize,
+    pub matched_pins: usize,
+}
+
+impl DecodedSaveCollectibles {
+    pub fn summary(&self, matched_pins: usize) -> SaveSummary {
+        SaveSummary {
+            completion_pct: self.completion_pct,
+            discovery_count: self.discovery_found.len(),
+            gang_cleared_count: self.gang_cleared.len(),
+            discovered_vehicles_count: self.discovered_vehicles.len(),
+            matched_pins,
+        }
+    }
 }
 
 /// Maps Rockstar JOAAT collectible hashes to Open GTA 6 Map marker keys.
@@ -236,6 +269,11 @@ pub fn read_save_collectibles(
     params: &CryptoParams,
     raw: &[u8],
 ) -> Result<DecodedSaveCollectibles, String> {
+    let (doc, completion_pct) = decode_jsav_value(params, raw)?;
+    Ok(extract_save_sections(&doc, completion_pct))
+}
+
+fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), String> {
     if raw.len() < HDR_LEN || &raw[..4] != b"ASAV" {
         return Err("not an ASAV file".into());
     }
@@ -277,15 +315,23 @@ pub fn read_save_collectibles(
     }
 
     let doc: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let completion_pct = if completion_pct.is_finite() { completion_pct } else { 0.0 };
+    Ok((doc, completion_pct))
+}
+
+/// Extract collectibles plus discovery / gang-operation / discovered-vehicle
+/// sections from a decoded JSAV document. Pure function over JSON so it is
+/// unit-testable without a real save file.
+fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
     let mut out = DecodedSaveCollectibles {
-        completion_pct: if completion_pct.is_finite() { completion_pct } else { 0.0 },
+        completion_pct,
         ..Default::default()
     };
-
     let Some(blocks) = doc.get("CodeSaveBlocks").and_then(Value::as_array) else {
-        return Ok(out);
+        return out;
     };
 
+    // Unique / Infinite collectibles (section e4fcc5fa), first matching block wins.
     for blk in blocks {
         let Some(sec) = find_object_key_ci(blk, SEC_COLLECTIBLES) else {
             continue;
@@ -299,14 +345,26 @@ pub fn read_save_collectibles(
         break;
     }
 
-    Ok(out)
+    extract_discovery(blocks, &mut out.discovery_found);
+    extract_gang_cleared(blocks, &mut out.gang_cleared);
+    extract_discovered_vehicles(blocks, &mut out.discovered_vehicles);
+    out
+}
+
+/// Normalize a JSAV key for comparison: strip a leading `$` / `0x` and lowercase.
+/// Handles `$0xe4fcc5fa`, `0xE4FCC5FA`, `e4fcc5fa` and plain field names alike.
+fn norm_key(s: &str) -> String {
+    let s = s.trim().strip_prefix('$').unwrap_or(s.trim());
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    s.to_ascii_lowercase()
 }
 
 fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let want = norm_key(key);
     match v {
         Value::Object(obj) => {
             for (k, val) in obj {
-                if k.eq_ignore_ascii_case(key) {
+                if norm_key(k) == want {
                     return Some(val);
                 }
             }
@@ -329,7 +387,165 @@ fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+/// Direct (non-recursive) field lookup by normalized key names.
+fn get_field<'a>(v: &'a Value, names: &[&str]) -> Option<&'a Value> {
+    let Value::Object(obj) = v else { return None };
+    for name in names {
+        let want = norm_key(name);
+        if let Some((_, val)) = obj.iter().find(|(k, _)| norm_key(k) == want) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn num_u32(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .or_else(|| v.as_i64().map(|n| n as u64))
+        .or_else(|| v.as_f64().map(|f| f as u64))
+        .map(|n| n as u32)
+}
+
+/// Collect every object in a subtree matching `pred` (records nested in typed arrays included).
+fn collect_records<'a>(v: &'a Value, pred: &dyn Fn(&Value) -> bool, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(obj) => {
+            if pred(v) {
+                out.push(v);
+            }
+            for val in obj.values() {
+                collect_records(val, pred, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_records(item, pred, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Payload(s) for a CodeSaveBlocks section: either the block whose `Name`
+/// equals the section id (payload = its `Data`), or a direct `$0x<id>` key
+/// nested anywhere in the block (real JSAV wraps sections two levels deep).
+fn section_payloads<'a>(blocks: &'a [Value], section: &str) -> Vec<&'a Value> {
+    let want = norm_key(section);
+    let mut out = Vec::new();
+    for blk in blocks {
+        if let Some(name) = get_field(blk, &["name"]) {
+            if let Some(id) = parse_hash_val(name) {
+                if norm_key(&format!("{id:08x}")) == want {
+                    out.push(get_field(blk, &["data"]).unwrap_or(blk));
+                    continue;
+                }
+            }
+        }
+        if let Some(v) = find_object_key_ci(blk, section) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn extract_discovery(blocks: &[Value], out_found: &mut HashSet<u32>) {
+    for payload in section_payloads(blocks, SEC_DISCOVERY) {
+        let mut recs = Vec::new();
+        // Real JSAV field keys are hashed: acec22be = location hash, 56df0684 = state flags.
+        collect_records(
+            payload,
+            &|o: &Value| {
+                get_field(o, &["56df0684", "stateflags"]).is_some()
+                    && get_field(o, &["acec22be", "name"]).is_some()
+            },
+            &mut recs,
+        );
+        for rec in recs {
+            let sf = get_field(rec, &["56df0684", "stateflags"]).and_then(num_u32).unwrap_or(0);
+            if sf & 0x80 != 0 {
+                if let Some(h) = get_field(rec, &["acec22be", "name"]).and_then(parse_hash_val) {
+                    if h != 0 {
+                        out_found.insert(h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_gang_cleared(blocks: &[Value], out_cleared: &mut HashSet<u32>) {
+    for payload in section_payloads(blocks, SEC_ENTERPRISES) {
+        let mut recs = Vec::new();
+        // Real JSAV field keys are hashed: 943db143 = enterprise status bitfield
+        // (base 0xBE plus flags; 0x800 = cleared), 03ba57ab = enterprise/gang id.
+        // No clean JOAAT title formula exists for these ids, so cleared gang
+        // operations surface as a summary count rather than per-pin matches.
+        collect_records(
+            payload,
+            &|o: &Value| {
+                get_field(o, &["943db143", "status"]).is_some()
+                    && (get_field(o, &["03ba57ab", "id"]).is_some()
+                        || get_field(o, &["name"]).is_some()
+                        || get_field(o, &["e30a73b2"]).is_some())
+            },
+            &mut recs,
+        );
+        for rec in recs {
+            let st = get_field(rec, &["943db143", "status"]).and_then(num_u32).unwrap_or(0);
+            if st & 0x800 != 0 {
+                let idv = get_field(rec, &["03ba57ab", "id"])
+                    .or_else(|| get_field(rec, &["name"]))
+                    .or_else(|| get_field(rec, &["e30a73b2"]));
+                if let Some(h) = idv.and_then(parse_hash_val) {
+                    if h != 0 {
+                        out_cleared.insert(h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_discovered_vehicles(blocks: &[Value], out_found: &mut HashSet<u32>) {
+    for payload in section_payloads(blocks, SEC_DISCOVERABLE) {
+        let mut recs = Vec::new();
+        // Real JSAV field keys are hashed: 53786a88 = type, 872289a1 = name hashes, 4b621302 = flags.
+        collect_records(
+            payload,
+            &|o: &Value| {
+                get_field(o, &["53786a88", "discoverabletype"]).and_then(num_u32) == Some(3)
+            },
+            &mut recs,
+        );
+        for rec in recs {
+            let Some(hashes) = get_field(rec, &["872289a1", "namehashes"]).and_then(as_jsav_array) else {
+                continue;
+            };
+            let Some(flags) = get_field(rec, &["4b621302", "flags"]).and_then(as_jsav_array) else {
+                continue;
+            };
+            for (hv, fv) in hashes.iter().zip(flags.iter()) {
+                if num_u32(fv).map_or(false, |f| f & 1 != 0) {
+                    if let Some(h) = parse_hash_val(hv) {
+                        if h != 0 {
+                            out_found.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn parse_hash_val(v: &Value) -> Option<u32> {
+    // Typed-value wrapper: {"$data": "0x..."} (also plain arrays are handled by as_jsav_array).
+    if let Value::Object(obj) = v {
+        if let Some(inner) = obj.get("$data") {
+            if inner != v {
+                return parse_hash_val(inner);
+            }
+        }
+    }
     if let Some(n) = v.as_i64() {
         return Some(n as u32);
     }
@@ -591,6 +807,18 @@ impl SaveBridge {
             }
         }
 
+        // 3. Hideout luxury watches: keyword -> `watch<id>` JOAAT. A watch qualifies when its own
+        //    title/area/description names the hideout, or when a marker named for the hideout
+        //    (gang operation, safe, unique weapon, ...) sits within 50 m of the watch pin.
+        for m in markers {
+            if categories[m.cat_idx].key != "watch" {
+                continue;
+            }
+            for h in hideout_watch_hashes(m, markers) {
+                add(h, m.key.clone());
+            }
+        }
+
         bridge
     }
 
@@ -607,8 +835,49 @@ impl SaveBridge {
     }
 
     pub fn match_save(&self, save: &DecodedSaveCollectibles) -> HashSet<String> {
+        // Only collectible hashes map 1:1 to pins. Discovery locations, cleared gang
+        // operations and discovered vehicle models use internal ids with no clean
+        // title/JOAAT formula against Open GTA 6 Map pins (verified against a real
+        // autosave), so they surface as summary counts instead of pin matches.
         self.match_hashes(save.unique_found.iter().chain(save.infinite_found.iter()))
     }
+}
+
+/// Hideout name keyword -> luxury-watch id suffix. The ASAV collectible hash for the
+/// watch hidden at that hideout is `joaat("watch" + suffix)`.
+const HIDEOUT_WATCH_BY_KEYWORD: &[(&str, &str)] = &[
+    ("kingpin bowling", "crowex013"),
+    ("palmer fishing warehouse", "crowex009"),
+    ("leonida carrier warehouse", "crowex011"),
+    ("saber shipping facility", "blancgiroux011"),
+    ("casa guardia", "crowex005"),
+    ("kamar devon", "novak006"),
+    ("southside trap house", "blancgiroux010"),
+    ("watson bay safehouse", "blancgiroux012"),
+];
+
+const HIDEOUT_WATCH_ANCHOR_MAX_M: f64 = 50.0;
+
+/// JOAAT hashes of hideout watches for one Open GTA 6 Map watch marker.
+/// Matches on the watch's own text, or on a nearby (<50 m) marker named for the hideout.
+/// Generic repeated watch titles (e.g. many "B&G Ark Royal Ashore" pins) never match
+/// by model name alone, so this cannot false-positive on title lookalikes.
+fn hideout_watch_hashes(marker: &Marker, markers: &[Marker]) -> Vec<u32> {
+    let hay = format!("{} {} {}", marker.name, marker.area, marker.desc).to_lowercase();
+    let mut out = Vec::new();
+    for &(keyword, suffix) in HIDEOUT_WATCH_BY_KEYWORD {
+        let title_hit = hay.contains(keyword);
+        let anchor_hit = !title_hit
+            && markers.iter().any(|o| {
+                o.name.to_lowercase().contains(keyword)
+                    && (o.game_x - marker.game_x).hypot(o.game_y - marker.game_y)
+                        <= HIDEOUT_WATCH_ANCHOR_MAX_M
+            });
+        if title_hit || anchor_hit {
+            out.push(joaat(&format!("watch{suffix}")));
+        }
+    }
+    out
 }
 
 fn extract_prefixed_hex(shot: Option<&Value>, prefix: &str) -> Option<u32> {
@@ -709,6 +978,120 @@ mod tests {
     }
 
     #[test]
+    fn extract_save_sections_decodes_discovery_gang_and_vehicles() {
+        // Name/Data block shape (0x-prefixed ids, $data typed arrays).
+        let doc: Value = serde_json::json!({
+            "CodeSaveBlocks": [
+                {
+                    "Name": "0x940e954d",
+                    "Data": {"FlagState": [
+                        {"Name": "0x03aa7058", "StateFlags": 0x80680},
+                        {"Name": "0x11111111", "StateFlags": 0x7f},
+                    ]},
+                },
+                {
+                    "Name": "0xdee848ca",
+                    "Data": {"Data": [
+                        {"Id": "0x865ff13b", "Status": 0x8be},
+                        {"Id": "0x22222222", "Status": 0x7ff},
+                    ]},
+                },
+                {
+                    "Name": "0xdbf71c51",
+                    "Data": {"Discoverables": [
+                        {"DiscoverableType": 3,
+                         "NameHashes": {"$data": [0xc1e908d2u32, 0x1044926fu32]},
+                         "Flags": {"$data": [3, 0]}},
+                        {"DiscoverableType": 2,
+                         "NameHashes": [0x33333333u32],
+                         "Flags": [1]},
+                    ]},
+                },
+            ]
+        });
+        let dec = extract_save_sections(&doc, 12.5);
+        assert_eq!(dec.completion_pct, 12.5);
+        assert_eq!(dec.discovery_found, HashSet::from([0x03aa_7058]));
+        assert_eq!(dec.gang_cleared, HashSet::from([0x865f_f13b]));
+        assert_eq!(dec.discovered_vehicles, HashSet::from([0xc1e9_08d2]));
+        let s = dec.summary(7);
+        assert_eq!(
+            (s.discovery_count, s.gang_cleared_count, s.discovered_vehicles_count, s.matched_pins),
+            (1, 1, 1, 7)
+        );
+
+        // Direct `$0x<section>` key shape decodes the same way.
+        let doc2: Value = serde_json::json!({
+            "CodeSaveBlocks": [
+                {"$0x940e954d": {"FlagState": [{"Name": 0x03aa7059u32, "StateFlags": 0x80}]}},
+            ]
+        });
+        let dec2 = extract_save_sections(&doc2, 0.0);
+        assert_eq!(dec2.discovery_found, HashSet::from([0x03aa_7059]));
+
+        // Real JSAV shape: blocks wrap sections in `$0x7a47cb05`, fields are hashed keys,
+        // typed arrays use $content/$data wrappers. Verified against a real autosave.
+        let doc3: Value = serde_json::json!({
+            "CodeSaveBlocks": [
+                {"$0x7a47cb05": {"$0x940e954d": {"$0xe7c7e525": [
+                    {"$0x56df0684": 0x80680, "$0xacec22be": {"$data": "0xffe1c6ce"}},
+                    {"$0x56df0684": 0x3e, "$0xacec22be": {"$data": "0x11111111"}},
+                ]}}},
+                {"$0x7a47cb05": {"$0xdee848ca": {"$0xb411fa7e": [
+                    {"$0x03ba57ab": 0x22222222u32, "$0x943db143": 0x8be},
+                    {"$0x03ba57ab": 0x33333333u32, "$0x943db143": 0xbe},
+                ]}}},
+                {"$0x7a47cb05": {"$0xdbf71c51": {"$0x1b02caf4": [
+                    {"$0x53786a88": 3,
+                     "$0x872289a1": {"$content": "int_array", "$data": [0x44444444u32, 0x55555555u32]},
+                     "$0x4b621302": {"$content": "int_array", "$data": [1, 0]}},
+                ]}}},
+            ]
+        });
+        let dec3 = extract_save_sections(&doc3, 49.5);
+        assert_eq!(dec3.discovery_found, HashSet::from([0xffe1_c6ce]));
+        assert_eq!(dec3.gang_cleared, HashSet::from([0x2222_2222]));
+        assert_eq!(dec3.discovered_vehicles, HashSet::from([0x4444_4444]));
+    }
+
+    #[test]
+    fn hideout_watch_matches_title_and_nearby_anchor_without_false_positives() {
+        let mk = |key: &str, name: &str, gx: f64, gy: f64| Marker {
+            key: key.into(),
+            cat_idx: 0,
+            name: name.into(),
+            area: String::new(),
+            desc: String::new(),
+            screenshot: String::new(),
+            rng_warning: false,
+            pays_money: false,
+            game_x: gx,
+            game_y: gy,
+            u: 0.0,
+            v: 0.0,
+        };
+        let markers = vec![
+            // 0: title names the hideout
+            mk("w-title", "Luxury Watch (Kingpin Bowling)", 0.0, 0.0),
+            // 1: generic title, gang operation named for the hideout 20 m away
+            mk("w-near", "Crowex Octane 'Orca'", 1000.0, 0.0),
+            mk("gang-kingpin", "Kingpin Bowling", 1020.0, 0.0),
+            // 2: generic title near a Saber-titled safe (7 m)
+            mk("w-saber", "Luxury Watch: B&G Ark Royal Ashore", 2000.0, 0.0),
+            mk("safe-saber", "Safe - Saber Shipping Facility", 2007.0, 0.0),
+            // 3: same model name as the saber watch but 500 m from any anchor -> no match
+            mk("w-far", "Luxury Watch: B&G Ark Royal Ashore", 3000.0, 0.0),
+            // 4: 60 m from the Kingpin anchor -> outside the 50 m guard
+            mk("w-60m", "Luxury Watch", 960.0, 0.0),
+        ];
+        assert_eq!(hideout_watch_hashes(&markers[0], &markers), vec![joaat("watchcrowex013")]);
+        assert_eq!(hideout_watch_hashes(&markers[1], &markers), vec![joaat("watchcrowex013")]);
+        assert_eq!(hideout_watch_hashes(&markers[3], &markers), vec![joaat("watchblancgiroux011")]);
+        assert!(hideout_watch_hashes(&markers[5], &markers).is_empty());
+        assert!(hideout_watch_hashes(&markers[6], &markers).is_empty());
+    }
+
+    #[test]
     #[ignore]
     fn probe_real_local_autosave() {
         let client = std::sync::Arc::new(HttpClient::new().expect("http"));
@@ -751,4 +1134,5 @@ mod tests {
             }
         }
     }
+
 }

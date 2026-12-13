@@ -2,7 +2,8 @@
 //! Zero OpenGL/DX12/Vulkan/WebView2 -> 0 MB Dedicated GPU VRAM.
 
 use crate::coords::{local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
-use crate::data::MapData;
+use crate::coords::PlayerTrail;
+use crate::data::{is_permanent_category, CustomPin, MapData};
 use crate::live::LivePlayer;
 use crate::tiles::{DecodedTile, TileKey, TileManager};
 use std::collections::HashSet;
@@ -228,7 +229,9 @@ impl PixelCanvas {
                     continue;
                 }
                 let is_found = collected.contains(&m.key);
-                if is_found && hide_collected {
+                // Permanent infrastructure (safehouses, shops, ATMs, hospitals, ...)
+                // stays visible under Hide Found; it is not a one-time collectible.
+                if is_found && hide_collected && !is_permanent_category(cat) {
                     continue;
                 }
                 if is_found == pass_uncollected {
@@ -369,6 +372,75 @@ impl PixelCanvas {
         }
     }
 
+    fn draw_line_px(&mut self, a: (f64, f64), b: (f64, f64), color: u32) {
+        let dist = (b.0 - a.0).hypot(b.1 - a.1);
+        let steps = (dist.ceil() as usize).max(1);
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let x = (a.0 + (b.0 - a.0) * t).round() as i32;
+            let y = (a.1 + (b.1 - a.1) * t).round() as i32;
+            // 2x2 block so the trail reads at low zoom.
+            self.set_px(x, y, color);
+            self.set_px(x + 1, y, color);
+            self.set_px(x, y + 1, color);
+            self.set_px(x + 1, y + 1, color);
+        }
+    }
+
+    /// Draw a polyline through normalized (u, v) points on the CPU pixel buffer.
+    pub fn draw_polyline_uv(&mut self, cam: &Camera, pts: &[(f64, f64)], color: u32) {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        let screen_pts: Vec<(f64, f64)> = pts
+            .iter()
+            .map(|&(u, v)| cam.uv_to_viewport(u, v, w, h))
+            .collect();
+        for seg in screen_pts.windows(2) {
+            self.draw_line_px(seg[0], seg[1], color);
+        }
+    }
+
+    /// Draw the 250-point player breadcrumb trail (cyan line).
+    pub fn draw_trail(&mut self, cam: &Camera, trail: &PlayerTrail) {
+        if trail.len() < 2 {
+            return;
+        }
+        let pts: Vec<(f64, f64)> = trail.points().iter().copied().collect();
+        self.draw_polyline_uv(cam, &pts, 0x0038_BDF8);
+    }
+
+    /// Draw user pins (magenta diamonds) joined in order by the route line.
+    pub fn draw_custom_pins(&mut self, cam: &Camera, pins: &[CustomPin]) {
+        if pins.is_empty() {
+            return;
+        }
+        let w = self.width as f64;
+        let h = self.height as f64;
+        if pins.len() > 1 {
+            let pts: Vec<(f64, f64)> = pins.iter().map(|p| (p.u, p.v)).collect();
+            self.draw_polyline_uv(cam, &pts, 0x00E8_79F9);
+        }
+        for p in pins {
+            let (sx, sy) = cam.uv_to_viewport(p.u, p.v, w, h);
+            if sx < -14.0 || sy < -14.0 || sx > w + 14.0 || sy > h + 14.0 {
+                continue;
+            }
+            let cx = sx.round() as i32;
+            let cy = sy.round() as i32;
+            for dy in -8i32..=8 {
+                for dx in -8i32..=8 {
+                    let d = dx.abs() + dy.abs();
+                    if d <= 6 {
+                        self.set_px(cx + dx, cy + dy, 0x00E8_79F9);
+                    } else if d <= 8 {
+                        self.set_px(cx + dx, cy + dy, 0x0010_141C);
+                    }
+                }
+            }
+            self.set_px(cx, cy, 0x00FF_FFFF);
+        }
+    }
+
     /// Draw live player position dot + directional facing arrow on top of map markers.
     pub fn draw_player(&mut self, cam: &Camera, p: &LivePlayer) {
         let w = self.width as f64;
@@ -469,6 +541,76 @@ mod tests {
         // Non-cash pin keeps pin fill at exact center
         c.draw_pin(16, 16, 6, 0x0006_D6A0, false, false);
         assert_eq!(c.pixels[16 * 32 + 16], 0x0006_D6A0);
+    }
+
+    fn one_marker_data(key: &str, group: &str) -> MapData {
+        use crate::data::{Category, Marker};
+        MapData {
+            categories: vec![Category {
+                key: key.into(),
+                name: key.into(),
+                group: group.into(),
+                collectible: group == "Collectibles",
+                pays_money: false,
+                reward: "",
+                unlock_note: "",
+                color_rgb: 0xFF0000,
+                marker_indices: vec![0],
+            }],
+            markers: vec![Marker {
+                key: "m1".into(),
+                cat_idx: 0,
+                name: "M1".into(),
+                area: String::new(),
+                desc: String::new(),
+                screenshot: String::new(),
+                rng_warning: false,
+                pays_money: false,
+                game_x: 0.0,
+                game_y: 0.0,
+                u: 0.5,
+                v: 0.5,
+            }],
+        }
+    }
+
+    #[test]
+    fn hide_found_keeps_permanent_markers_visible_but_hides_collectibles() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let collected: HashSet<String> = HashSet::from(["m1".into()]);
+        let enabled = |k: &str| HashSet::from([k.to_string()]);
+
+        // Collectible found marker is hidden.
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let data = one_marker_data("card", "Collectibles");
+        c.draw_markers(&cam, &data, &enabled("card"), &collected, true, None, None);
+        assert_eq!(c.pixels[32 * 64 + 32], DAY_BG);
+
+        // Permanent (Places) found marker stays visible as a found pin.
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let data = one_marker_data("safehouse", "Places");
+        c.draw_markers(&cam, &data, &enabled("safehouse"), &collected, true, None, None);
+        assert_ne!(c.pixels[32 * 64 + 32], DAY_BG);
+    }
+
+    #[test]
+    fn trail_and_custom_pins_draw_on_canvas() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let mut trail = PlayerTrail::default();
+        assert!(trail.record(0.5, 0.5));
+        assert!(trail.record(0.51, 0.5));
+        c.draw_trail(&cam, &trail);
+        assert_eq!(c.pixels[32 * 64 + 32], 0x0038_BDF8);
+
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        c.draw_custom_pins(&cam, &[CustomPin { u: 0.5, v: 0.5, label: "Pin 1".into() }]);
+        assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white diamond center
+        assert_eq!(c.pixels[32 * 64 + 35], 0x00E8_79F9); // magenta diamond body
     }
 
     #[test]

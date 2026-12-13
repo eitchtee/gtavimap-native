@@ -8,12 +8,19 @@ mod render;
 mod save;
 mod tiles;
 
-use coords::{hit_test, Camera};
-use data::{load_map_data, MapData, UserProgress};
+use coords::{
+    distance_m, format_distance, hit_test, nearest_point, route_distance_m, Camera, PlayerTrail,
+};
+use data::{
+    is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, MapData,
+    UserProgress, MAX_CUSTOM_PINS,
+};
 use http::HttpClient;
 use live::{ram_category_matches, LiveTracker};
 use render::{rgb_to_colorref, PixelCanvas};
-use save::{load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge};
+use save::{
+    load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::ptr;
@@ -27,7 +34,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -76,6 +83,22 @@ const BTN_DAY_NIGHT: u32 = 5;
 const BTN_REFRESH: u32 = 6;
 const BTN_TOGGLE_SIDEBAR: u32 = 7;
 const BTN_FOLLOW: u32 = 8;
+const BTN_TRAIL: u32 = 9;
+const BTN_NEAREST: u32 = 10;
+
+/// Result handed from a background save-sync thread to the UI thread.
+struct PendingSaveSync {
+    matched: HashSet<String>,
+    summary: Option<SaveSummary>,
+}
+
+fn save_summary_text(s: &SaveSummary) -> String {
+    format!(
+        "Save {:.1}% · pins {} · locations {} · gang cleared {} · vehicles {}",
+        s.completion_pct, s.matched_pins, s.discovery_count, s.gang_cleared_count,
+        s.discovered_vehicles_count
+    )
+}
 
 enum ListRow {
     Category(usize),
@@ -135,9 +158,14 @@ struct AppState {
 
     save_bridge: Arc<Mutex<Option<Arc<SaveBridge>>>>,
     save_crypto: Arc<Mutex<Option<CryptoParams>>>,
-    pending_save_sync: Arc<Mutex<Option<HashSet<String>>>>,
+    pending_save_sync: Arc<Mutex<Option<PendingSaveSync>>>,
     last_synced_save: Option<(PathBuf, SystemTime)>,
     save_sync_in_flight: bool,
+    save_summary: Option<SaveSummary>,
+
+    trail: PlayerTrail,
+    show_trail: bool,
+    custom_pins: Vec<CustomPin>,
 }
 
 impl AppState {
@@ -194,6 +222,97 @@ impl AppState {
         }
     }
 
+    fn trail_btn_rect(&self) -> BtnRect {
+        let fb = self.follow_btn_rect();
+        BtnRect {
+            id: BTN_TRAIL,
+            x: fb.x + fb.w + 8,
+            y: 8,
+            w: 92,
+            h: 28,
+            label: if self.show_trail { "Trail (T)" } else { "Trail off" },
+        }
+    }
+
+    fn nearest_btn_rect(&self) -> BtnRect {
+        let tb = self.trail_btn_rect();
+        BtnRect {
+            id: BTN_NEAREST,
+            x: tb.x + tb.w + 8,
+            y: 8,
+            w: 104,
+            h: 28,
+            label: "Nearest (N)",
+        }
+    }
+
+    fn route_points(&self) -> Vec<(f64, f64)> {
+        self.custom_pins.iter().map(|p| (p.u, p.v)).collect()
+    }
+
+    fn route_text(&self) -> String {
+        if self.custom_pins.len() >= 2 {
+            format!(
+                "{} across {} pins",
+                format_distance(route_distance_m(&self.route_points())),
+                self.custom_pins.len()
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    fn add_custom_pin_at(&mut self, u: f64, v: f64) {
+        if self.custom_pins.len() >= MAX_CUSTOM_PINS {
+            self.loading_msg = format!("Pin limit reached ({MAX_CUSTOM_PINS}); press X to clear");
+            self.invalidate();
+            return;
+        }
+        let n = self.custom_pins.len() + 1;
+        self.custom_pins.push(CustomPin { u, v, label: format!("Pin {n}") });
+        self.loading_msg = format!("Pin {n} dropped · Route: {}", self.route_text());
+        self.save_progress();
+        self.invalidate();
+    }
+
+    fn clear_custom_pins(&mut self) {
+        if !self.custom_pins.is_empty() {
+            self.custom_pins.clear();
+            self.loading_msg = "Custom pins cleared".into();
+            self.save_progress();
+            self.invalidate();
+        }
+    }
+
+    fn jump_to_nearest_uncollected(&mut self) {
+        let Some(p) = self.live.player.clone() else {
+            self.loading_msg = "Nearest: live player not active".into();
+            self.invalidate();
+            return;
+        };
+        let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
+            let cat = &self.data.categories[m.cat_idx];
+            if self.enabled_cats.contains(&cat.key) && !self.collected.contains(&m.key) {
+                Some((i, m.game_x, m.game_y))
+            } else {
+                None
+            }
+        });
+        match nearest_point(pts, p.x, p.y) {
+            Some(idx) => {
+                let m = &self.data.markers[idx];
+                let d = distance_m((p.x, p.y), (m.game_x, m.game_y));
+                let msg = format!("Nearest uncollected: {} ({})", m.name, format_distance(d));
+                self.jump_to_marker(idx);
+                self.loading_msg = msg;
+            }
+            None => {
+                self.loading_msg = "Nearest: no uncollected marker in enabled categories".into();
+                self.invalidate();
+            }
+        }
+    }
+
     fn toggle_follow_player(&mut self) {
         self.follow_player = !self.follow_player;
         if self.follow_player {
@@ -219,6 +338,7 @@ impl AppState {
             center_v: Some(self.cam.center_v),
             zoom: Some(self.cam.zoom),
             seen_follow_tip: self.seen_follow_tip,
+            custom_pins: self.custom_pins.clone(),
         };
         let _ = p.save(&self.progress_path);
     }
@@ -318,9 +438,9 @@ impl AppState {
             Ok(map_data) => {
                 let total_markers = map_data.markers.len();
                 let total_cats = map_data.categories.len();
-                let valid_keys: HashSet<&str> =
-                    map_data.categories.iter().map(|c| c.key.as_str()).collect();
-                self.enabled_cats.retain(|k| valid_keys.contains(k.as_str()));
+                // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) to their subcategories.
+                self.enabled_cats =
+                    migrate_enabled_categories(&self.enabled_cats, &map_data.categories);
                 self.data = map_data;
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
@@ -356,23 +476,21 @@ impl AppState {
         std::thread::spawn(move || {
             let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories));
             *bridge_slot.lock().unwrap() = Some(Arc::clone(&bridge));
+            let mut outcome = PendingSaveSync { matched: HashSet::new(), summary: None };
             if let Ok(params) = load_crypto_params(&client, &cache_dir) {
                 *crypto_slot.lock().unwrap() = Some(params.clone());
                 if let Some((path, _)) = save_path {
                     if let Ok(raw) = std::fs::read(&path) {
                         if let Ok(dec) = read_save_collectibles(&params, &raw) {
                             let matched = bridge.match_save(&dec);
-                            *pending_slot.lock().unwrap() = Some(matched);
-                            unsafe {
-                                PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
-                            }
-                            return;
+                            let summary = dec.summary(matched.len());
+                            outcome = PendingSaveSync { matched, summary: Some(summary) };
                         }
                     }
                 }
             }
-            // Clear in-flight even if no save/crypto available
-            *pending_slot.lock().unwrap() = Some(HashSet::new());
+            // Post even with no save/crypto so the in-flight flag clears.
+            *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
                 PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
             }
@@ -400,12 +518,16 @@ impl AppState {
         let pending_slot = Arc::clone(&self.pending_save_sync);
         let hwnd_val = self.hwnd as isize;
         std::thread::spawn(move || {
-            let matched = std::fs::read(&stamp.0)
+            let outcome = std::fs::read(&stamp.0)
                 .ok()
                 .and_then(|raw| read_save_collectibles(&params, &raw).ok())
-                .map(|dec| bridge.match_save(&dec))
-                .unwrap_or_default();
-            *pending_slot.lock().unwrap() = Some(matched);
+                .map(|dec| {
+                    let matched = bridge.match_save(&dec);
+                    let summary = dec.summary(matched.len());
+                    PendingSaveSync { matched, summary: Some(summary) }
+                })
+                .unwrap_or(PendingSaveSync { matched: HashSet::new(), summary: None });
+            *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
                 PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
             }
@@ -414,18 +536,33 @@ impl AppState {
 
     fn apply_save_sync(&mut self) {
         self.save_sync_in_flight = false;
-        let Some(matched) = self.pending_save_sync.lock().unwrap().take() else {
+        let Some(outcome) = self.pending_save_sync.lock().unwrap().take() else {
             return;
         };
+        let had_summary = outcome.summary.is_some();
+        if let Some(summary) = outcome.summary {
+            self.save_summary = Some(summary);
+        }
         let mut added = 0usize;
-        for key in matched {
+        for key in outcome.matched {
             if self.collected.insert(key) {
                 added += 1;
             }
         }
         if added > 0 {
-            self.loading_msg = format!("Auto-synced +{added} found item(s) from save");
+            self.loading_msg = match self.save_summary {
+                Some(s) => format!(
+                    "Auto-synced +{added} found item(s) from save · {}",
+                    save_summary_text(&s)
+                ),
+                None => format!("Auto-synced +{added} found item(s) from save"),
+            };
             self.save_progress();
+            self.invalidate();
+        } else if had_summary {
+            if let Some(s) = self.save_summary {
+                self.loading_msg = format!("Save synced · {}", save_summary_text(&s));
+            }
             self.invalidate();
         }
         // Re-check live RAM hashes in case they arrived before SaveBridge finished loading.
@@ -548,7 +685,10 @@ impl AppState {
                 if !self.enabled_cats.contains(&cat.key) {
                     return None;
                 }
-                if self.hide_collected && self.collected.contains(&m.key) {
+                if self.hide_collected
+                    && self.collected.contains(&m.key)
+                    && !is_permanent_category(cat)
+                {
                     return None;
                 }
                 let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
@@ -657,6 +797,17 @@ impl AppState {
             self.toggle_follow_player();
             return;
         }
+        let trb = self.trail_btn_rect();
+        if !right_click && hit_rect(trb, x, y) {
+            self.show_trail = !self.show_trail;
+            self.invalidate();
+            return;
+        }
+        let nb = self.nearest_btn_rect();
+        if !right_click && hit_rect(nb, x, y) {
+            self.jump_to_nearest_uncollected();
+            return;
+        }
 
         let sw = self.sidebar_w();
         if x < sw {
@@ -749,6 +900,10 @@ impl AppState {
                 self.hovered_marker,
                 self.selected_marker,
             );
+            if self.show_trail {
+                self.canvas.draw_trail(&self.cam, &self.trail);
+            }
+            self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
             if let Some(ref p) = self.live.player {
                 self.canvas.draw_player(&self.cam, p);
             }
@@ -797,6 +952,24 @@ impl AppState {
             draw_button(mem_dc, tb, false, self.font_bold);
             let fb = self.follow_btn_rect();
             draw_button(mem_dc, fb, self.follow_player, self.font_small);
+            let trb = self.trail_btn_rect();
+            draw_button(mem_dc, trb, self.show_trail, self.font_small);
+            let nb = self.nearest_btn_rect();
+            draw_button(mem_dc, nb, false, self.font_small);
+            if self.custom_pins.len() >= 2 {
+                let rw = 196;
+                let rx = mx + mw - rw - 8;
+                fill_rect_rgb(mem_dc, rx, 8, rx + rw, 36, COL_PANEL);
+                frame_rect_rgb(mem_dc, rx, 8, rx + rw, 36, COL_BORDER);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                let route_txt = format!(
+                    "Route {} · {} pins (X clears)",
+                    format_distance(route_distance_m(&self.route_points())),
+                    self.custom_pins.len()
+                );
+                draw_text_line(mem_dc, &route_txt, rx + 6, 8, rx + rw - 6, 36, DT_CENTER);
+            }
             if self.show_follow_tip {
                 let tx = fb.x;
                 let ty = fb.y + fb.h + 6;
@@ -869,7 +1042,13 @@ impl AppState {
         }
         SelectObject(hdc, self.font_small);
         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-        let prog_txt = format!("Collectibles: {found} / {total} ({pct}%)");
+        let prog_txt = match self.save_summary {
+            Some(s) if s.completion_pct > 0.0 => format!(
+                "Collectibles: {found} / {total} ({pct}%) · Save {:.1}%",
+                s.completion_pct
+            ),
+            _ => format!("Collectibles: {found} / {total} ({pct}%)"),
+        };
         draw_text_line(hdc, &prog_txt, 14, 124, sw - 14, 144, DT_CENTER);
 
         // Live telemetry + current save strip
@@ -1010,12 +1189,10 @@ impl AppState {
         let title_w = (inner_w - status_w - 6).max(100);
 
         let dist_part = self.live.player.as_ref().map(|p| {
-            let d = (m.game_x - p.x).hypot(m.game_y - p.y);
-            if d >= 1000.0 {
-                format!(" · {:.1} km away", d / 1000.0)
-            } else {
-                format!(" · {:.0} m away", d)
-            }
+            format!(
+                " · {} away",
+                format_distance(distance_m((p.x, p.y), (m.game_x, m.game_y)))
+            )
         }).unwrap_or_default();
         let sub = if m.area.is_empty() {
             format!("{}  ({:.0}, {:.0}){dist_part}", cat.name, m.game_x, m.game_y)
@@ -1240,7 +1417,7 @@ impl AppState {
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         let right_msg = format!(
-            "Zoom {:.1} | $ = Cash | ! = Ch.3 Lock | Click: Toggle | RClick cat: Solo | Tab: Panel",
+            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | N: Nearest | Tab: Panel",
             self.cam.zoom
         );
         draw_text_line(hdc, &right_msg, self.win_w / 2 + 126, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
@@ -1361,6 +1538,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
+                    if state.trail.record(pu, pv) {
+                        dirty = true;
+                    }
                     if state.show_follow_tip {
                         state.dismiss_follow_tip();
                     }
@@ -1416,7 +1596,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             SetFocus(hwnd);
             let tb = state.toggle_btn_rect();
             let fb = state.follow_btn_rect();
-            if x >= state.sidebar_w() && !hit_rect(tb, x, y) && !hit_rect(fb, x, y) && y < state.win_h - STATUS_HEIGHT {
+            let trb = state.trail_btn_rect();
+            let nb = state.nearest_btn_rect();
+            if x >= state.sidebar_w()
+                && !hit_rect(tb, x, y)
+                && !hit_rect(fb, x, y)
+                && !hit_rect(trb, x, y)
+                && !hit_rect(nb, x, y)
+                && y < state.win_h - STATUS_HEIGHT
+            {
                 state.dragging = true;
                 state.drag_moved = false;
                 state.drag_start_x = x;
@@ -1446,7 +1634,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_RBUTTONUP => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            state.handle_click(x, y, true);
+            // Shift+Right-Click on the map drops a custom pin (MK_SHIFT = 0x0004);
+            // plain Right-Click keeps its existing behaviour (sidebar category solo).
+            if wparam & 0x0004 != 0
+                && x >= state.sidebar_w()
+                && y < state.win_h - STATUS_HEIGHT
+            {
+                let (mx, my, mw, mh) = state.map_rect();
+                let (u, v) = state.cam.viewport_to_uv(
+                    (x - mx) as f64,
+                    (y - my) as f64,
+                    mw as f64,
+                    mh as f64,
+                );
+                state.add_custom_pin_at(u, v);
+            } else {
+                state.handle_click(x, y, true);
+            }
             0
         }
         WM_MOUSEMOVE => {
@@ -1552,6 +1756,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     // G -> Toggle Follow Live Player
                     state.dismiss_follow_tip();
                     state.toggle_follow_player();
+                }
+                0x54 => {
+                    // T -> Toggle breadcrumb trail; Shift+T clears it
+                    if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+                        state.trail.clear();
+                        state.show_trail = true;
+                        state.loading_msg = "Breadcrumb trail cleared".into();
+                    } else {
+                        state.show_trail = !state.show_trail;
+                    }
+                    state.invalidate();
+                }
+                0x4E => {
+                    // N -> Jump camera to nearest uncollected marker in enabled categories
+                    state.jump_to_nearest_uncollected();
+                }
+                0x58 => {
+                    // X -> Clear custom pins / route
+                    state.clear_custom_pins();
                 }
                 _ => {}
             }
@@ -1733,9 +1956,16 @@ fn main() {
         pending_save_sync: Arc::new(Mutex::new(None)),
         last_synced_save: None,
         save_sync_in_flight: false,
+        save_summary: None,
+        trail: PlayerTrail::default(),
+        show_trail: true,
+        custom_pins: progress.custom_pins.clone(),
     });
 
     state.live.poll();
+    if let Some(ref p) = state.live.player.clone() {
+        state.trail.record(p.u, p.v);
+    }
     if let Some(ref p) = state.live.player {
         state.auto_followed_session = true;
         state.follow_player = true;

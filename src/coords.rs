@@ -87,6 +87,94 @@ pub fn game_to_uv(x: f64, y: f64) -> (f64, f64) {
     (u, v)
 }
 
+/// Convert normalized (u, v) back to GTA VI game-world (x, y) metres.
+#[inline]
+pub fn uv_to_game(u: f64, v: f64) -> (f64, f64) {
+    (WORLD_LEFT + u * WORLD_SIZE, WORLD_TOP - v * WORLD_SIZE)
+}
+
+/// Straight-line distance in metres between two game-world points.
+#[inline]
+pub fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// Human distance: metres below 1 km, otherwise kilometres with one decimal.
+pub fn format_distance(m: f64) -> String {
+    if m >= 1000.0 {
+        format!("{:.1} km", m / 1000.0)
+    } else {
+        format!("{:.0} m", m)
+    }
+}
+
+/// Total length in metres of a polyline through normalized (u, v) points.
+pub fn route_distance_m(points: &[(f64, f64)]) -> f64 {
+    points
+        .windows(2)
+        .map(|w| distance_m(uv_to_game(w[0].0, w[0].1), uv_to_game(w[1].0, w[1].1)))
+        .sum()
+}
+
+/// Find the closest point to `(x, y)` among `(id, x, y)` game-world points.
+pub fn nearest_point<I>(points: I, x: f64, y: f64) -> Option<usize>
+where
+    I: IntoIterator<Item = (usize, f64, f64)>,
+{
+    let mut best: Option<(usize, f64)> = None;
+    for (id, px, py) in points {
+        let d = (px - x).hypot(py - y);
+        if best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((id, d));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+/// Player breadcrumb trail: the last 250 positions, recorded only after moving
+/// at least `TRAIL_MIN_MOVE_M` metres; a jump of over `TRAIL_RESET_M` metres
+/// (teleport / session change) starts a fresh trail.
+pub const TRAIL_MAX: usize = 250;
+pub const TRAIL_MIN_MOVE_M: f64 = 5.0;
+pub const TRAIL_RESET_M: f64 = 1000.0;
+
+#[derive(Debug, Default)]
+pub struct PlayerTrail {
+    points: std::collections::VecDeque<(f64, f64)>,
+}
+
+impl PlayerTrail {
+    /// Record a position; returns true when a point was actually added.
+    pub fn record(&mut self, u: f64, v: f64) -> bool {
+        if let Some(&(lu, lv)) = self.points.back() {
+            let moved_m = (u - lu).hypot(v - lv) * WORLD_SIZE;
+            if moved_m < TRAIL_MIN_MOVE_M {
+                return false;
+            }
+            if moved_m > TRAIL_RESET_M {
+                self.points.clear();
+            }
+        }
+        self.points.push_back((u, v));
+        while self.points.len() > TRAIL_MAX {
+            self.points.pop_front();
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.points.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn points(&self) -> &std::collections::VecDeque<(f64, f64)> {
+        &self.points
+    }
+}
+
 /// Return the valid Web Mercator tile coordinate range [min, max] (inclusive) at integer zoom z.
 #[cfg(test)]
 pub fn tile_bounds(z: u32) -> (i32, i32) {
@@ -152,6 +240,56 @@ mod tests {
         let (u1, v1) = cam.viewport_to_uv(cx, cy, vp_w, vp_h);
         assert!((u0 - u1).abs() < 1e-9);
         assert!((v0 - v1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trail_records_only_past_threshold_caps_at_250_and_resets_on_teleport() {
+        let mut t = PlayerTrail::default();
+        assert!(t.record(0.5, 0.5));
+        assert!(!t.record(0.5, 0.5)); // no movement
+        let near_u = 0.5 + 2.0 / WORLD_SIZE; // 2 m < 5 m threshold
+        assert!(!t.record(near_u, 0.5));
+        let far_u = 0.5 + 10.0 / WORLD_SIZE; // 10 m from last recorded point
+        assert!(t.record(far_u, 0.5));
+        assert_eq!(t.len(), 2);
+
+        // Ring buffer: 300 more points 10 m apart keep only the last 250.
+        let mut u = far_u;
+        for _ in 0..300 {
+            u += 10.0 / WORLD_SIZE;
+            assert!(t.record(u, 0.5));
+        }
+        assert_eq!(t.len(), TRAIL_MAX);
+        assert_eq!(*t.points().back().unwrap(), (u, 0.5));
+
+        // Teleport (>1 km) starts a fresh trail instead of a line across the map.
+        assert!(t.record(0.9, 0.9));
+        assert_eq!(t.len(), 1);
+        t.clear();
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn distance_route_and_nearest_helpers() {
+        // uv <-> game round trip
+        let (gx, gy) = uv_to_game(0.25, 0.75);
+        let (u, v) = game_to_uv(gx, gy);
+        assert!((u - 0.25).abs() < 1e-12 && (v - 0.75).abs() < 1e-12);
+
+        assert_eq!(format_distance(42.4), "42 m");
+        assert_eq!(format_distance(1000.0), "1.0 km");
+        assert_eq!(format_distance(2500.0), "2.5 km");
+
+        // 0.001 uv = 24.576 m; two segments of that length.
+        assert!((route_distance_m(&[(0.0, 0.0), (0.001, 0.0), (0.001, 0.001)]) - 49.152).abs() < 1e-6);
+        assert_eq!(route_distance_m(&[(0.5, 0.5)]), 0.0);
+        assert_eq!(route_distance_m(&[]), 0.0);
+
+        assert_eq!(
+            nearest_point([(0, 100.0, 0.0), (1, 3.0, 4.0), (2, 50.0, 0.0)], 0.0, 0.0),
+            Some(1)
+        );
+        assert_eq!(nearest_point(std::iter::empty(), 0.0, 0.0), None);
     }
 
     #[test]
