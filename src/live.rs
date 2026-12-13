@@ -477,6 +477,7 @@ pub fn ram_category_matches(meta_38: u32, meta_30: u32, cat_key: &str, cat_colle
         (0xFFD7_38EE, _) => cat_key == "watch",
         (_, 0x8C65_C9C9) => cat_key == "bookswap",
         (0xAA50_CECE, _) => matches!(cat_key, "waink" | "mural" | "streetart" | "magazine"),
+        (_, 0xAEDA_7008) => cat_key == "hoop", // basketball hoops (verified live: 100 items)
         _ => cat_collectible,
     }
 }
