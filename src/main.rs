@@ -2029,7 +2029,8 @@ fn main() {
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        SetTimer(hwnd, IDT_LIVE_POLL, 200, None);
+        // ~60 Hz so Follow tracks smoothly; heavier scans inside poll() are time-gated.
+        SetTimer(hwnd, IDT_LIVE_POLL, 16, None);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
