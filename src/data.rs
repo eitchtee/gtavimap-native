@@ -603,10 +603,12 @@ fn slugify(s: &str) -> String {
 /// Split keys are `{parent}-{slug}` (weapon: `weapon-unique` / `weapon-pickup`,
 /// vehicle: `vehicle-request` / `vehicle-spawn`, gang: `gang-compound`,
 /// other: `other-{type-slug}`), which `migrate_enabled_categories` relies on.
-fn split_subcategory(kind: &str, item_type: &str) -> Option<(String, String)> {
+fn split_subcategory(kind: &str, item_type: &str, name: &str) -> Option<(String, String)> {
     let t = item_type.trim();
+    // Legendary weapons are typed "Weapon pickup" upstream but are unique, keepable weapons.
+    let legendary = name.to_lowercase().contains("legendary");
     match (kind, t) {
-        ("weapon", "Unique Weapon") => Some(("weapon-unique".into(), "Unique weapons".into())),
+        ("weapon", _) if t == "Unique Weapon" || legendary => Some(("weapon-unique".into(), "Unique weapons".into())),
         ("weapon", "Weapon pickup") => Some(("weapon-pickup".into(), "Weapon pickups".into())),
         ("vehicle", "Vehicle request") => {
             Some(("vehicle-request".into(), "Vehicle requests".into()))
@@ -698,7 +700,7 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
         }
 
         // Split overloaded kinds (weapon/other/vehicle/gang) into per-type subcategories.
-        let split = split_subcategory(&loc.kind, &loc.item_type);
+        let split = split_subcategory(&loc.kind, &loc.item_type, &loc.name);
         let wanted_key = split
             .as_ref()
             .map(|(k, _)| k.clone())
@@ -708,13 +710,18 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
         } else {
             let idx = data.categories.len();
             // Inherit group/colour/collectible from the parent kind category when present.
-            let (group, color_rgb, collectible) = cat_map
-                .get(&loc.kind)
-                .map(|&pi| {
-                    let p = &data.categories[pi];
-                    (p.group.clone(), p.color_rgb, p.collectible)
-                })
-                .unwrap_or_else(|| ("Other".to_string(), 0xBDB2FF, false));
+            let (group, color_rgb, collectible) = if wanted_key == "weapon-unique" {
+                // Unique weapons are kept, like collectibles (yellow, as in game).
+                ("Collectibles".to_string(), 0xF7C948, true)
+            } else {
+                cat_map
+                    .get(&loc.kind)
+                    .map(|&pi| {
+                        let p = &data.categories[pi];
+                        (p.group.clone(), p.color_rgb, p.collectible)
+                    })
+                    .unwrap_or_else(|| ("Other".to_string(), 0xBDB2FF, false))
+            };
             let (pays_money, reward, unlock_note) = category_meta(&loc.kind, &group);
             let reward = if wanted_key == "weapon-unique" {
                 "No cash — unique weapon (often looted from gang operations)"
@@ -966,6 +973,7 @@ mod tests {
         let locs = vec![
             raw_loc("unique-weapon-001", "weapon", "Unique Weapon"),
             raw_loc("weapon-spawn-001", "weapon", "Weapon pickup"),
+            RawLocation { name: "Legendary Shotgun".into(), ..raw_loc("weapon-spawn-003", "weapon", "Weapon pickup") },
             raw_loc("wyman-car-001", "other", "Wyman Car"),
             raw_loc("shipwreck-001", "other", "Shipwreck"),
             raw_loc("car-meet-001", "other", "Car Meet"),
@@ -986,7 +994,8 @@ mod tests {
         );
         let by_key = |k: &str| data.categories.iter().find(|c| c.key == k).unwrap();
         assert_eq!(by_key("weapon-unique").name, "Unique weapons");
-        assert_eq!(by_key("weapon-unique").marker_indices.len(), 1);
+        assert!(by_key("weapon-unique").collectible);
+        assert_eq!(by_key("weapon-unique").marker_indices.len(), 2);
         assert_eq!(by_key("weapon-pickup").marker_indices.len(), 1);
         assert_eq!(by_key("vehicle").marker_indices.len(), 2);
         assert!(by_key("vehicle-request").collectible); // inherits Collectibles group
