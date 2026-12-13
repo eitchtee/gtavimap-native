@@ -2,7 +2,7 @@
 //! so the shader/pipeline cache is never invalidated) and unencrypted ASAV save-header watcher.
 
 use crate::coords::{game_to_uv, WORLD_LEFT, WORLD_SIZE, WORLD_TOP};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -75,6 +75,10 @@ pub struct LiveTracker {
     last_proc_scan: Instant,
     last_save_scan: Instant,
     last_collectible_scan: Instant,
+    mod_file_mtime: Option<SystemTime>,
+    /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops).
+    pub mod_done: HashSet<u32>,
+    pub mod_done_dirty: bool,
     vtable_kind: HashMap<u64, u8>,
     collectibles_seeded: bool,
     pub player: Option<LivePlayer>,
@@ -137,6 +141,9 @@ impl LiveTracker {
             pending_pickups: Vec::new(),
             live_found_dirty: false,
             game_running: false,
+            mod_file_mtime: None,
+            mod_done: HashSet::new(),
+            mod_done_dirty: false,
             access_denied: false,
         }
     }
@@ -250,6 +257,21 @@ impl LiveTracker {
                 if next_save != self.save {
                     self.save = next_save;
                     changed = true;
+                }
+                // VISE keeps the mod's storage beside its scripts: <root>\scripts (VODKA) or <root>\bin\scripts (LarpCity).
+                let mod_file = [root.join("scripts"), root.join("bin").join("scripts")]
+                    .into_iter()
+                    .map(|d| d.join(".data").join("gtavimap_sync.json"))
+                    .find(|p| p.exists());
+                if let Some(path) = mod_file {
+                    let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    if mtime != self.mod_file_mtime {
+                        self.mod_file_mtime = mtime;
+                        if let Some(done) = fs::read(&path).ok().and_then(|b| parse_mod_storage(&b)) {
+                            self.mod_done = done;
+                            self.mod_done_dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -443,6 +465,13 @@ impl LiveTracker {
         self.vtable_kind.insert(vt, kind);
         kind
     }
+}
+
+/// Parse VISE storage `{"done_json": "[\"0179139d\", ...]", ...}` written by `gtavimap_sync.luau`.
+fn parse_mod_storage(bytes: &[u8]) -> Option<HashSet<u32>> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let ids: Vec<String> = serde_json::from_str(v.get("done_json")?.as_str()?).ok()?;
+    Some(ids.iter().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect())
 }
 
 /// Inspect the first 4 bytes of `CCollectable::GetNumFound` (`vtable + 0x20`):
@@ -882,6 +911,13 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_mod_storage_reads_done_ids() {
+        let file = br#"{"done_json":"[\"0179139d\",\"9164bfef\"]"}"#;
+        assert_eq!(parse_mod_storage(file).unwrap(), HashSet::from([0x0179_139D, 0x9164_BFEF]));
+        assert!(parse_mod_storage(br#"{"seq":0}"#).is_none());
+    }
 
     #[test]
     fn parse_play_log_extracts_base_and_title_for_build_1_0_2_1() {

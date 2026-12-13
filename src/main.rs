@@ -572,7 +572,28 @@ impl AppState {
         }
     }
 
+    /// Mark pins for the ids the `gtavimap_sync.luau` mod reports done (exact, via SaveBridge).
+    fn sync_mod_done(&mut self) {
+        if !self.live.mod_done_dirty {
+            return;
+        }
+        let Some(bridge) = self.save_bridge.lock().unwrap().clone() else { return };
+        self.live.mod_done_dirty = false;
+        let mut added = 0usize;
+        for key in bridge.match_hashes(self.live.mod_done.iter()) {
+            if self.collected.insert(key) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang item(s)");
+            self.save_progress();
+            self.invalidate();
+        }
+    }
+
     fn sync_live_collectibles(&mut self) {
+        self.sync_mod_done();
         if !self.live.live_found_dirty && self.live.pending_pickups.is_empty() {
             return;
         }
