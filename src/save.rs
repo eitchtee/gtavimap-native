@@ -646,23 +646,40 @@ fn extract_found_hashes(tbl: &Value, out: &mut HashSet<u32>) {
     }
 }
 
-fn fetch_bridge_json(client: &HttpClient, cache_dir: &Path, rel: &str) -> Option<Vec<u8>> {
-    fetch_cached(client, cache_dir, rel, BRIDGE_HOST, &format!("/GTAVIMap/{rel}"))
+fn fetch_bridge_json(
+    client: &HttpClient,
+    cache_dir: &Path,
+    rel: &str,
+    force_refresh: bool,
+) -> Option<Vec<u8>> {
+    fetch_cached(client, cache_dir, rel, BRIDGE_HOST, &format!("/GTAVIMap/{rel}"), force_refresh)
 }
 
 /// Fetch `host` + `url_path` once into `cache/bridge/<rel>` (or reuse a legacy `cache/data/<rel>` copy).
-fn fetch_cached(client: &HttpClient, cache_dir: &Path, rel: &str, host: &str, url_path: &str) -> Option<Vec<u8>> {
-    // Reuse existing cached JeanRopke JSON if present, otherwise fetch once into cache/data/bridge/.
+fn fetch_cached(
+    client: &HttpClient,
+    cache_dir: &Path,
+    rel: &str,
+    host: &str,
+    url_path: &str,
+    force_refresh: bool,
+) -> Option<Vec<u8>> {
+    // Reuse existing cached JSON if present, otherwise fetch once into cache/bridge/.
+    // `force_refresh` (the Refresh button) skips both caches so upstream fixes land.
     let legacy = cache_dir.join("data").join(rel.replace('/', "\\"));
-    if let Ok(b) = fs::read(&legacy) {
-        if !b.is_empty() {
-            return Some(b);
+    if !force_refresh {
+        if let Ok(b) = fs::read(&legacy) {
+            if !b.is_empty() {
+                return Some(b);
+            }
         }
     }
     let local = cache_dir.join("bridge").join(rel.replace('/', "\\"));
-    if let Ok(b) = fs::read(&local) {
-        if !b.is_empty() {
-            return Some(b);
+    if !force_refresh {
+        if let Ok(b) = fs::read(&local) {
+            if !b.is_empty() {
+                return Some(b);
+            }
         }
     }
     let bytes = client.get_https(host, url_path).ok()?;
@@ -703,6 +720,7 @@ impl SaveBridge {
         cache_dir: &Path,
         markers: &[Marker],
         categories: &[Category],
+        force_refresh: bool,
     ) -> Self {
         let mut bridge = Self::default();
         let mut add = |h: u32, key: String| {
@@ -785,7 +803,7 @@ impl SaveBridge {
         }
 
         // 1b. LootGoblinTracker card map: every card's native hash with its world position.
-        if let Some(bytes) = fetch_cached(client, cache_dir, CARD_MAP_REL, CARD_MAP_HOST, CARD_MAP_PATH) {
+        if let Some(bytes) = fetch_cached(client, cache_dir, CARD_MAP_REL, CARD_MAP_HOST, CARD_MAP_PATH, force_refresh) {
             for (h, gx, gy) in parse_card_map(&bytes) {
                 if let Some(mk) = nearest_marker_key(markers, categories, "card", gx, gy, 45.0) {
                     add(h, mk);
@@ -794,7 +812,7 @@ impl SaveBridge {
         }
 
         // 1b'. LootGoblinTracker unique weapons: owned weapon-kit hash (from the VISE mod) -> pin id.
-        if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH) {
+        if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH, force_refresh) {
             for (h, id) in parse_weapon_kits(&bytes) {
                 if markers.iter().any(|m| m.key == id) {
                     add(h, id);
@@ -803,14 +821,14 @@ impl SaveBridge {
         }
 
         // 1c. Robberies and gang operations: save ids -> names (hash database) -> pins with that name.
-        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1) {
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1, force_refresh) {
             for (id, label) in tsv_pairs(&tsv, "id", "label") {
                 for mk in markers_named(markers, categories, &["store", "smash", "bank", "payday"], &label, false) {
                     add(id, mk);
                 }
             }
         }
-        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_GANGS.0, HASH_DB_HOST, HASH_DB_GANGS.1) {
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_GANGS.0, HASH_DB_HOST, HASH_DB_GANGS.1, force_refresh) {
             for (id, name) in tsv_pairs(&tsv, "owner_hash", "map_name") {
                 for mk in markers_named(markers, categories, &["gang"], &name, true) {
                     add(id, mk);
@@ -820,7 +838,7 @@ impl SaveBridge {
 
         // 1d. Stunt jumps, knife flights, under-the-bridge: `completionstate` id -> jeanropke coords -> nearest pin.
         for rel in STUNT_FILES {
-            let Some(cats) = fetch_bridge_json(client, cache_dir, rel).and_then(|b| serde_json::from_slice::<Vec<BridgeCat>>(&b).ok()) else {
+            let Some(cats) = fetch_bridge_json(client, cache_dir, rel, force_refresh).and_then(|b| serde_json::from_slice::<Vec<BridgeCat>>(&b).ok()) else {
                 continue;
             };
             for c in cats {
@@ -842,7 +860,7 @@ impl SaveBridge {
 
         // 2. Coordinate-verified native hash bridge (exact game-file coords -> nearest Open GTA 6 Map pin)
         for &(tag, rel) in BRIDGE_FILES {
-            let Some(bytes) = fetch_bridge_json(client, cache_dir, rel) else {
+            let Some(bytes) = fetch_bridge_json(client, cache_dir, rel, force_refresh) else {
                 continue;
             };
             let Ok(cats) = serde_json::from_slice::<Vec<BridgeCat>>(&bytes) else {
@@ -1397,7 +1415,7 @@ mod tests {
             &cache.join("data"),
             false,
         ).unwrap();
-        let bridge = SaveBridge::build(&client, cache, &map_data.markers, &map_data.categories);
+        let bridge = SaveBridge::build(&client, cache, &map_data.markers, &map_data.categories, false);
         let matched = bridge.match_save(&dec);
         println!(
             "Save {}: completion={:.2}% unique={} infinite={} => matched {} Open GTA 6 Map pins:",

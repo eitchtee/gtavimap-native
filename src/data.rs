@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const DATA_HOST: &str = "fbritoferreira.github.io";
 const DATA_PREFIX: &str = "/gta6/";
-const RPF_HOST: &str = "gtavimap.com";
+const RPF_HOST: &str = "jeanropke.github.io";
 const RPF_SNAP_MAX_M: f64 = 25.0;
 
 const RPF_SNAP_SOURCES: &[(&str, &[&str])] = &[
@@ -338,7 +338,7 @@ pub fn load_map_data(
 
     let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
     clean_card_pins(&mut data);
-    snap_to_rpf_coords(&client, cache_dir, &mut data);
+    snap_to_rpf_coords(&client, cache_dir, &mut data, force_refresh);
     Ok(data)
 }
 
@@ -465,14 +465,23 @@ fn clean_card_pins(data: &mut MapData) {
     }
 }
 
-fn fetch_or_cache_rpf(client: &HttpClient, cache_dir: &Path, filename: &str) -> Option<Vec<u8>> {
+fn fetch_or_cache_rpf(
+    client: &HttpClient,
+    cache_dir: &Path,
+    filename: &str,
+    force_refresh: bool,
+) -> Option<Vec<u8>> {
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
-    if let Ok(bytes) = fs::read(&local_path) {
-        if !bytes.is_empty() {
-            return Some(bytes);
+    if !force_refresh {
+        if let Ok(bytes) = fs::read(&local_path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
         }
     }
-    let url_path = format!("/data/gtavi/{filename}");
+    // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
+    // mirror serves the identical dataset under /GTAVIMap/.
+    let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
     let bytes = client.get_https(RPF_HOST, &url_path).ok()?;
     if let Some(parent) = local_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -560,7 +569,12 @@ fn snap_category_1to1(
     snapped
 }
 
-fn snap_to_rpf_coords(client: &HttpClient, cache_dir: &Path, data: &mut MapData) {
+fn snap_to_rpf_coords(
+    client: &HttpClient,
+    cache_dir: &Path,
+    data: &mut MapData,
+    force_refresh: bool,
+) {
     let mut file_cache: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
     for &(kind, files) in RPF_SNAP_SOURCES {
         let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
@@ -569,7 +583,7 @@ fn snap_to_rpf_coords(client: &HttpClient, cache_dir: &Path, data: &mut MapData)
         let mut rpf_pts = Vec::new();
         for &f in files {
             let pts = file_cache.entry(f).or_insert_with(|| {
-                fetch_or_cache_rpf(client, cache_dir, f)
+                fetch_or_cache_rpf(client, cache_dir, f, force_refresh)
                     .map(|b| parse_rpf_points(&b))
                     .unwrap_or_default()
             });

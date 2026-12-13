@@ -119,6 +119,9 @@ struct AppState {
     screenshots: ScreenshotCache,
     data: MapData,
     pending_data: Arc<Mutex<Option<Result<MapData, String>>>>,
+    /// Whether the in-flight data load was a Refresh; the save bridge rebuild
+    /// that follows it re-fetches its cached datasets too.
+    data_force_refresh: bool,
     loading_msg: String,
 
     exe_dir: PathBuf,
@@ -414,6 +417,7 @@ impl AppState {
     }
 
     fn start_data_load(&mut self, force_refresh: bool) {
+        self.data_force_refresh = force_refresh;
         self.loading_msg = if force_refresh {
             "Refreshing GTAVIMap datasets...".into()
         } else {
@@ -469,13 +473,14 @@ impl AppState {
         let crypto_slot = Arc::clone(&self.save_crypto);
         let save_path = self.live.save.as_ref().map(|s| (s.path.clone(), s.modified));
         let pending_slot = Arc::clone(&self.pending_save_sync);
+        let force_refresh = self.data_force_refresh;
         let hwnd_val = self.hwnd as isize;
         self.save_sync_in_flight = save_path.is_some();
         if let Some(ref sp) = save_path {
             self.last_synced_save = Some(sp.clone());
         }
         std::thread::spawn(move || {
-            let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories));
+            let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories, force_refresh));
             *bridge_slot.lock().unwrap() = Some(Arc::clone(&bridge));
             let mut outcome = PendingSaveSync { matched: HashSet::new(), summary: None };
             if let Ok(params) = load_crypto_params(&client, &cache_dir) {
@@ -1967,6 +1972,7 @@ fn main() {
         screenshots,
         data: MapData::default(),
         pending_data: Arc::new(Mutex::new(None)),
+        data_force_refresh: false,
         loading_msg: "Starting...".into(),
         exe_dir,
         progress_path,
