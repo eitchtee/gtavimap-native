@@ -4,6 +4,7 @@
 use crate::coords::{local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
 use crate::coords::PlayerTrail;
 use crate::data::{is_permanent_category, CustomPin, MapData};
+use crate::icons::{self, icon_row};
 use crate::live::LivePlayer;
 use crate::tiles::{DecodedTile, TileKey, TileManager};
 use std::collections::HashSet;
@@ -217,6 +218,7 @@ impl PixelCanvas {
         let w = self.width as f64;
         let h = self.height as f64;
         let pin_r = if cam.zoom < 11.5 { 4 } else if cam.zoom < 13.0 { 5 } else { 6 };
+        let icon_size = (pin_r - 4) as usize;
 
         // Pass 1: regular markers (collected first, then uncollected on top).
         for pass_uncollected in [false, true] {
@@ -245,8 +247,7 @@ impl PixelCanvas {
                 if is_found {
                     self.draw_found_marker(sx.round() as i32, sy.round() as i32, pin_r);
                 } else {
-                    let r = if m.pays_money { pin_r.max(5) } else { pin_r };
-                    self.draw_pin(sx.round() as i32, sy.round() as i32, r, cat.color_rgb, false, m.pays_money);
+                    self.draw_pin(sx.round() as i32, sy.round() as i32, icon_size, icon_row(&cat.key), m.pays_money);
                 }
             }
         }
@@ -260,11 +261,12 @@ impl PixelCanvas {
                 if sx >= -16.0 && sy >= -16.0 && sx <= w + 16.0 && sy <= h + 16.0 {
                     let cx = sx.round() as i32;
                     let cy = sy.round() as i32;
-                    self.draw_circle_outline(cx, cy, 10, 0x00FF_FFFF);
                     if is_found {
+                        self.draw_circle_outline(cx, cy, 10, 0x00FF_FFFF);
                         self.draw_found_marker(cx, cy, 8);
                     } else {
-                        self.draw_pin(cx, cy, 8, cat.color_rgb, true, m.pays_money);
+                        self.draw_circle_outline(cx, cy, 14, 0x00FF_FFFF);
+                        self.draw_pin(cx, cy, 2, icon_row(&cat.key), m.pays_money);
                     }
                 }
             }
@@ -292,28 +294,23 @@ impl PixelCanvas {
         self.pixels[idx] = (r << 16) | (g << 8) | b;
     }
 
-    fn draw_pin(&mut self, cx: i32, cy: i32, r: i32, color: u32, bright_ring: bool, pays_money: bool) {
-        let outer = r + 2;
-        let outer2 = outer * outer;
-        let r2 = r * r;
-        let border = if bright_ring { 0x00FF_FFFF } else { 0x0010_141C };
-        for dy in -outer..=outer {
-            for dx in -outer..=outer {
-                let d2 = dx * dx + dy * dy;
-                if d2 <= r2 {
-                    self.set_px(cx + dx, cy + dy, color);
-                } else if d2 <= outer2 {
-                    self.set_px(cx + dx, cy + dy, border);
+    fn draw_pin(&mut self, cx: i32, cy: i32, size: usize, row: usize, pays_money: bool) {
+        icons::blit(&mut self.pixels, self.width, self.height, row, size, cx, cy);
+        if pays_money {
+            // Green '$' badge on the icon's bottom-right corner.
+            let half = icons::SIZES[size] as i32 / 2;
+            let (cx, cy) = (cx + half - 2, cy + half - 2);
+            for dy in -5i32..=5 {
+                for dx in -5i32..=5 {
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= 16 {
+                        self.set_px(cx + dx, cy + dy, 0x0021_9653);
+                    } else if d2 <= 25 {
+                        self.set_px(cx + dx, cy + dy, 0x0008_0A0F);
+                    }
                 }
             }
-        }
-        if pays_money {
-            // High-contrast 5x7 '$' glyph centered in the pin.
-            let luma = (((color >> 16) & 0xFF) * 299
-                + ((color >> 8) & 0xFF) * 587
-                + (color & 0xFF) * 114)
-                / 1000;
-            let fg = if luma > 145 { 0x000E_131C } else { 0x00FF_FFFF };
+            let fg = 0x00FF_FFFF;
             const DOLLAR: [u8; 7] = [
                 0b00100, // ..#..
                 0b01111, // .####
@@ -331,10 +328,6 @@ impl PixelCanvas {
                     }
                 }
             }
-        } else {
-            // Subtle specular center dot so overlapping pins remain crisp.
-            self.set_px(cx - 1, cy - 1, 0x00FF_FFFF);
-            self.set_px(cx, cy - 1, 0x00FF_FFFF);
         }
     }
 
@@ -529,18 +522,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cash_pin_draws_contrasting_dollar_glyph() {
+    fn cash_pin_draws_dollar_badge_on_icon_corner() {
         let mut c = PixelCanvas::new();
-        c.resize(32, 32);
-        // Light gold cash pin -> dark '$' center pixel
-        c.draw_pin(16, 16, 6, 0x00FF_D166, false, true);
-        assert_eq!(c.pixels[16 * 32 + 16], 0x000E_131C);
-        // Dark magenta cash pin -> white '$' center pixel
-        c.draw_pin(16, 16, 6, 0x00F7_2585, false, true);
-        assert_eq!(c.pixels[16 * 32 + 16], 0x00FF_FFFF);
-        // Non-cash pin keeps pin fill at exact center
-        c.draw_pin(16, 16, 6, 0x0006_D6A0, false, false);
-        assert_eq!(c.pixels[16 * 32 + 16], 0x0006_D6A0);
+        c.resize(40, 40);
+        // 24px icon at (16,16): badge centred at (26,26), '$' centre pixel is white.
+        c.draw_pin(16, 16, 2, icon_row("bank"), true);
+        assert_eq!(c.pixels[26 * 40 + 26], 0x00FF_FFFF);
+        c.pixels.fill(0);
+        c.draw_pin(16, 16, 2, icon_row("bank"), false);
+        assert_eq!(c.pixels[26 * 40 + 26], 0);
     }
 
     fn one_marker_data(key: &str, group: &str) -> MapData {

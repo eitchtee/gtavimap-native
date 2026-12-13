@@ -1,0 +1,127 @@
+//! Category marker icons from LootGoblinTracker (https://github.com/Matotoru/LootGoblinTracker),
+//! pre-rasterized from its inline SVGs into `assets/icons.webp`: row = icon, columns = 16/20/24 px
+//! in 24 px cells.
+
+use std::sync::OnceLock;
+
+const CELL: usize = 24;
+pub const SIZES: [usize; 3] = [16, 20, 24];
+
+/// Atlas row for an Open GTA 6 Map category key (row order matches `assets/icons.webp`).
+pub fn icon_row(cat_key: &str) -> usize {
+    match cat_key {
+        "flamingo" => 1,
+        "card" => 2,
+        "scoop" => 3,
+        "waink" => 4,
+        "magazine" => 5,
+        "meditation" => 6,
+        "underwater" => 7,
+        "kenton" | "treasure" => 8,
+        "playlist" => 9,
+        "hoop" => 10,
+        "range" | "bret" => 11,
+        "stunt" => 12,
+        "race" => 13,
+        "drone" => 14,
+        "arcade" => 15,
+        "gang" | "gang-compound" => 16,
+        "bank" => 17,
+        "smash" => 18,
+        "store" => 19,
+        "fence" => 20,
+        "kittylab" => 21,
+        "loot" | "doubloon" => 22,
+        "watch" => 23,
+        "clothing" => 24,
+        "easteregg" => 25,
+        "package" => 26,
+        "meteorite" => 27,
+        "bottle" => 28,
+        "bookswap" => 29,
+        "mural" => 30,
+        "streetart" => 31,
+        "vehicle" | "vehicle-request" | "vehicle-spawn" => 32,
+        "bridge" => 33,
+        "knife" => 34,
+        "basejump" => 35,
+        "fishing" => 36,
+        "hunting" => 37,
+        "event" => 38,
+        "safe" => 39,
+        "towatm" => 40,
+        "payday" => 41,
+        "weapon" | "weapon-pickup" => 42,
+        "safehouse" | "hotel" => 43,
+        "shop" => 44,
+        "food" => 45,
+        "transport" => 46,
+        "civic" => 47,
+        "leisure" => 48,
+        "nature" | "building" => 49,
+        "weapon-unique" => 50,
+        _ => 0, // generic landmark star
+    }
+}
+
+struct Atlas {
+    width: usize,
+    rgba: Vec<u8>,
+}
+
+fn atlas() -> &'static Atlas {
+    static ATLAS: OnceLock<Atlas> = OnceLock::new();
+    ATLAS.get_or_init(|| {
+        let bytes: &[u8] = include_bytes!("../assets/icons.webp");
+        let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).expect("icons.webp header");
+        let (w, _) = dec.dimensions();
+        let mut rgba = vec![0u8; dec.output_buffer_size().expect("icons.webp size")];
+        dec.read_image(&mut rgba).expect("icons.webp decode");
+        assert!(dec.has_alpha(), "icons.webp must be RGBA");
+        Atlas { width: w as usize, rgba }
+    })
+}
+
+/// Alpha-blend icon `row` at size index `size` (into `SIZES`) centered on (cx, cy) of a 0x00RRGGBB buffer.
+pub fn blit(pixels: &mut [u32], width: usize, height: usize, row: usize, size: usize, cx: i32, cy: i32) {
+    let a = atlas();
+    let s = SIZES[size];
+    let (x0, y0) = (cx - s as i32 / 2, cy - s as i32 / 2);
+    for iy in 0..s {
+        let y = y0 + iy as i32;
+        if y < 0 || y as usize >= height {
+            continue;
+        }
+        for ix in 0..s {
+            let x = x0 + ix as i32;
+            if x < 0 || x as usize >= width {
+                continue;
+            }
+            let si = ((row * CELL + iy) * a.width + size * CELL + ix) * 4;
+            let alpha = a.rgba[si + 3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let di = y as usize * width + x as usize;
+            let bg = pixels[di];
+            let inv = 255 - alpha;
+            let mix = |fg: u8, shift: u32| (fg as u32 * alpha + ((bg >> shift) & 0xFF) * inv) / 255;
+            pixels[di] = (mix(a.rgba[si], 16) << 16) | (mix(a.rgba[si + 1], 8) << 8) | mix(a.rgba[si + 2], 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_has_a_row_per_icon_and_draws_opaque_center() {
+        assert_eq!(atlas().rgba.len() / 4 / atlas().width, 51 * CELL);
+        // Safehouse: dark rounded square; its centre is painted, its far corner stays background.
+        let mut px = vec![0x00FF_00FFu32; 32 * 32];
+        blit(&mut px, 32, 32, icon_row("safehouse"), 2, 16, 16);
+        assert_ne!(px[16 * 32 + 16], 0x00FF_00FF);
+        assert_eq!(px[0], 0x00FF_00FF);
+    }
+}
