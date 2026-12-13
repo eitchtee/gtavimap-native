@@ -3,6 +3,7 @@
 mod coords;
 mod data;
 mod http;
+mod icons;
 mod live;
 mod render;
 mod save;
@@ -1125,8 +1126,8 @@ impl AppState {
                         draw_text_line(hdc, "✓", bx, by - 1, bx + 14, by + 14, DT_CENTER);
                     }
 
-                    // Color swatch dot
-                    fill_rect_rgb(hdc, 30, ry + 8, 40, ry + 18, c.color_rgb);
+                    let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
+                    blit_icon(hdc, 27, ry + 5, icons::icon_row(&c.key), row_bg);
 
                     // Category name + optional $ / lock tag before count
                     let is_ch_locked = c.unlock_note.starts_with("Locked");
@@ -1164,7 +1165,8 @@ impl AppState {
                     let m = &self.data.markers[mi];
                     let cat = &self.data.categories[m.cat_idx];
                     let found = self.collected.contains(&m.key);
-                    fill_rect_rgb(hdc, 14, ry + 9, 22, ry + 17, if found { COL_GREEN } else { cat.color_rgb });
+                    let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
+                    blit_icon(hdc, 9, ry + 5, icons::icon_row(&cat.key), row_bg);
                     SelectObject(hdc, self.font_small);
                     SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
                     let label = format!("{} ({})", m.name, cat.name);
@@ -1433,6 +1435,29 @@ unsafe fn fill_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
     let rc = RECT { left: l, top: t, right: r, bottom: b };
     FillRect(hdc, &rc, brush);
     DeleteObject(brush);
+}
+
+/// Draw a 16px category icon with its top-left at (x, y), pre-blended over the solid `bg`.
+unsafe fn blit_icon(hdc: HDC, x: i32, y: i32, row: usize, bg: u32) {
+    let mut px = [bg; 16 * 16];
+    icons::blit(&mut px, 16, 16, row, 0, 8, 8);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 16,
+            biHeight: -16, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+    };
+    StretchDIBits(hdc, x, y, 16, 16, 0, 0, 16, 16, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 unsafe fn frame_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
