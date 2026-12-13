@@ -900,6 +900,8 @@ impl AppState {
                 format!(" ({})", s.slot)
             };
             (COL_MUTED, format!("Save: {ch}{}{pct}", s.mission))
+        } else if self.live.access_denied {
+            (COL_AMBER, "Live: run map as Admin (game elevated)".into())
         } else {
             (COL_MUTED, "Live: waiting for vodka.exe / larp.exe".into())
         };

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant, SystemTime};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -83,6 +83,7 @@ pub struct LiveTracker {
     pub pending_pickups: Vec<LivePickup>,
     pub live_found_dirty: bool,
     pub game_running: bool,
+    pub access_denied: bool,
 }
 
 impl Drop for LiveTracker {
@@ -136,6 +137,7 @@ impl LiveTracker {
             pending_pickups: Vec::new(),
             live_found_dirty: false,
             game_running: false,
+            access_denied: false,
         }
     }
 
@@ -156,6 +158,7 @@ impl LiveTracker {
         self.pending_pickups.clear();
         self.live_found_dirty = false;
         self.game_running = false;
+        self.access_denied = false;
     }
 
     /// Poll live player position (every call) and latest save header (every 3s).
@@ -256,6 +259,7 @@ impl LiveTracker {
 
     fn try_attach(&mut self) -> bool {
         let Some((pid, exe_name)) = find_game_process() else {
+            self.access_denied = false;
             return false;
         };
         let handle = unsafe {
@@ -267,8 +271,10 @@ impl LiveTracker {
             }
         };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            self.access_denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
             return false;
         }
+        self.access_denied = false;
         let exe_path = query_process_path(handle);
         let root = exe_path
             .as_deref()
@@ -713,7 +719,24 @@ fn find_game_base_in_memory(handle: HANDLE) -> Option<usize> {
             )
         };
         if ok != 0 && read_n >= 0x200 && is_gta_vi_1_0_2_1_pe_header(&header[..read_n]) {
-            return Some(base);
+            // Confirm the 185 MB mapped image is present at LOCAL_PLAYER_RVA (skips raw 114 MB file buffers).
+            let Some(probe_addr) = base.checked_add(LOCAL_PLAYER_RVA) else {
+                continue;
+            };
+            let mut probe = [0u8; 8];
+            let mut probe_n: usize = 0;
+            let rva_ok = unsafe {
+                ReadProcessMemory(
+                    handle,
+                    probe_addr as *const _,
+                    probe.as_mut_ptr().cast(),
+                    probe.len(),
+                    &mut probe_n,
+                )
+            };
+            if rva_ok != 0 && probe_n == 8 {
+                return Some(base);
+            }
         }
     }
     None
@@ -954,5 +977,27 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         // Wrong image size must not match
         buf[lfanew + 0x50..lfanew + 0x54].copy_from_slice(&0x1000u32.to_le_bytes());
         assert!(!is_gta_vi_1_0_2_1_pe_header(&buf));
+    }
+
+    #[test]
+    fn resolve_root_from_exe_handles_vodka_and_larpcity_layouts() {
+        let base = std::env::temp_dir().join(format!("gtavimap_root_{}", std::process::id()));
+        let vodka_root = base.join("Vodka");
+        let larp_root = base.join("Larp");
+        let larp_bin = larp_root.join("bin");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(vodka_root.join("data")).unwrap();
+        fs::create_dir_all(larp_root.join("data")).unwrap();
+        fs::create_dir_all(&larp_bin).unwrap();
+
+        assert_eq!(
+            resolve_root_from_exe(&vodka_root.join("vodka.exe")),
+            Some(vodka_root)
+        );
+        assert_eq!(
+            resolve_root_from_exe(&larp_bin.join("larp.exe")),
+            Some(larp_root)
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
