@@ -136,19 +136,20 @@ local inventories: { number } = {}
 local function refresh_inventories(ped: string)
     inventories = {}
     local function push(ok: boolean, id: any)
-        if ok and type(id) == "number" and id > 0 and not table.find(inventories, id) then
+        -- Ids are unsigned handles (the player's is 0xC0000002); 0 and 0xFFFFFFFF mean none.
+        if ok and type(id) == "number" and id ~= 0 and id ~= 0xFFFFFFFF and not table.find(inventories, id) then
             table.insert(inventories, id)
         end
     end
-    push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED", "h->i32", ped))
+    push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED", "h->u32", ped))
     for ch = 0, 2 do
-        push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_CHARACTER_INVENTORY_ID", "i32->i32", ch))
+        push(pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_CHARACTER_INVENTORY_ID", "i32->u32", ch))
     end
 end
 
 local function owns_kit(ped: string, kit: number): boolean
     for _, inv in inventories do
-        local ok, n = pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID", "i32,u32,i32->i32", inv, kit, 0)
+        local ok, n = pcall(vise.native.call, "INVENTORY::_INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID", "u32,u32,i32->i32", inv, kit, 0)
         if ok and type(n) == "number" and n > 0 then
             return true
         end
