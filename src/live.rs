@@ -189,10 +189,11 @@ impl LiveTracker {
                 ReadStatus::Ok(p) => {
                     let moved = match &self.player {
                         Some(prev) => {
-                            (prev.x - p.x).abs() > 0.25
-                                || (prev.y - p.y).abs() > 0.25
-                                || (prev.fwd_x - p.fwd_x).abs() > 0.03
-                                || (prev.fwd_y - p.fwd_y).abs() > 0.03
+                            // Small thresholds: at 60 Hz a walking player moves ~3 cm per tick.
+                            (prev.x - p.x).abs() > 0.01
+                                || (prev.y - p.y).abs() > 0.01
+                                || (prev.fwd_x - p.fwd_x).abs() > 0.002
+                                || (prev.fwd_y - p.fwd_y).abs() > 0.002
                         }
                         None => true,
                     };
