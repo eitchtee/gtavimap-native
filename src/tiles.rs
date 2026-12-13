@@ -13,21 +13,46 @@ use zune_jpeg::JpegDecoder;
 
 const TILE_HOST: &str = "map-tiles.b-cdn.net";
 const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
-/// Keep at most 320 decoded 256x256 BGRA tiles (~80 MB worst case) in RAM.
+/// Hard ceiling for decoded 256x256 BGRA tiles in RAM (320 tiles ~80 MB).
 /// A maximized 4K view at a fractional zoom (tiles ~181 px on screen) needs
 /// roughly 300 visible tiles; a smaller cap thrashes: visible tiles evict
 /// each other and flip between sharp tiles and stretched parent fallbacks
-/// on every repaint. Small windows never fill the cache, so the cap only
-/// costs memory when the view actually needs the tiles.
+/// on every repaint. The live budget is sized from the current view (see
+/// `tile_budget_for_visible`), so this ceiling is only reached when a
+/// maximized view really holds that many tiles.
 const MAX_MEM_TILES: usize = 320;
+/// Floor for the live tile budget, so a mostly off-world or tiny view still
+/// keeps a small working set warm.
+const MIN_MEM_TILES: usize = 48;
 /// Pending tile requests; must exceed the largest visible tile count too,
 /// or queued tiles get dropped and re-requested on every repaint.
 const TILE_QUEUE_MAX: usize = 512;
 const MAX_MEM_SHOTS: usize = 32;
+/// Decoded screenshots share an 8 MB byte budget; sizes vary with each
+/// image, so a count-only cap could hold far more than intended.
+const MAX_SHOT_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_THREADS: usize = 4;
 const SHOT_WORKERS: usize = 4;
-/// Tooltip previews render <= 360px wide; downscaling on decode keeps 32 shots under ~8 MB RAM.
+/// Tooltip previews render <= 360px wide; downscaling on decode plus the
+/// byte budget above keeps screenshot RAM bounded.
 const MAX_SHOT_PREVIEW_W: u32 = 360;
+
+/// Tile budget for a view showing `visible` tiles: the visible set, plus
+/// room for the parent tiles used as fallbacks while children load
+/// (about a quarter of the child count) and a small pan margin.
+fn tile_budget_for_visible(visible: usize) -> usize {
+    (visible + visible / 4 + 32).clamp(MIN_MEM_TILES, MAX_MEM_TILES)
+}
+
+/// Evict least recently used tiles until the cache fits `budget`.
+fn trim_tiles(cache: &mut HashMap<TileKey, (u64, Arc<DecodedTile>)>, budget: usize) {
+    while cache.len() > budget {
+        let Some((&oldest_key, _)) = cache.iter().min_by_key(|(_, (c, _))| *c) else {
+            break;
+        };
+        cache.remove(&oldest_key);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileKey {
@@ -47,6 +72,8 @@ pub struct DecodedTile {
 struct SharedState {
     cache: HashMap<TileKey, (u64, Arc<DecodedTile>)>,
     lru_clock: u64,
+    /// Live cap from the current view, at most `MAX_MEM_TILES`.
+    tile_budget: usize,
     in_flight: HashSet<TileKey>,
     failed: HashSet<TileKey>,
     queue: VecDeque<TileKey>,
@@ -68,6 +95,7 @@ impl TileManager {
             Mutex::new(SharedState {
                 cache: HashMap::new(),
                 lru_clock: 0,
+                tile_budget: MAX_MEM_TILES,
                 in_flight: HashSet::new(),
                 failed: HashSet::new(),
                 queue: VecDeque::new(),
@@ -114,10 +142,30 @@ impl TileManager {
     }
 
     /// Peek cache without enqueueing a network request (used for parent fallback tiles).
+    /// Counts as a use, so fallbacks that are on screen every repaint are not
+    /// the first tiles evicted.
     pub fn get_cached(&self, key: TileKey) -> Option<Arc<DecodedTile>> {
         let (lock, _) = &*self.state;
-        let st = lock.lock().unwrap();
-        st.cache.get(&key).map(|(_, t)| Arc::clone(t))
+        let mut st = lock.lock().unwrap();
+        let tile = st.cache.get(&key).map(|(_, t)| Arc::clone(t))?;
+        st.lru_clock += 1;
+        let clock = st.lru_clock;
+        if let Some(entry) = st.cache.get_mut(&key) {
+            entry.0 = clock;
+        }
+        Some(tile)
+    }
+
+    /// Size the decoded tile cache to a view showing `visible_tiles` tiles
+    /// and trim anything past the new budget right away, so shrinking the
+    /// window or zooming out releases memory instead of holding the
+    /// largest working set the app has ever needed.
+    pub fn set_view_budget(&self, visible_tiles: usize) {
+        let budget = tile_budget_for_visible(visible_tiles);
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.tile_budget = budget;
+        trim_tiles(&mut st.cache, budget);
     }
 
     pub fn shutdown(&self) {
@@ -184,11 +232,8 @@ fn worker_loop(
                 st.lru_clock += 1;
                 let clock = st.lru_clock;
                 st.cache.insert(key, (clock, Arc::new(tile)));
-                if st.cache.len() > MAX_MEM_TILES {
-                    if let Some((&oldest_key, _)) = st.cache.iter().min_by_key(|(_, (c, _))| *c) {
-                        st.cache.remove(&oldest_key);
-                    }
-                }
+                let budget = st.tile_budget;
+                trim_tiles(&mut st.cache, budget);
                 drop(st);
                 if hwnd != 0 {
                     unsafe {
@@ -229,10 +274,47 @@ fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
 struct ShotState {
     cache: HashMap<String, (u64, Arc<DecodedTile>)>,
     lru_clock: u64,
+    /// Sum of decoded pixel bytes currently cached, for the byte budget.
+    cache_bytes: usize,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
     queue: VecDeque<String>,
     shutdown: bool,
+}
+
+fn shot_bytes(img: &DecodedTile) -> usize {
+    img.pixels.len() * size_of::<u32>()
+}
+
+/// Evict least recently used screenshots until both the count and byte
+/// budgets fit. The newest entry is always kept, even if it alone is over.
+fn trim_shots(st: &mut ShotState) {
+    while st.cache.len() > 1 && (st.cache_bytes > MAX_SHOT_BYTES || st.cache.len() > MAX_MEM_SHOTS) {
+        let Some((oldest_key, _, oldest_bytes)) = st
+            .cache
+            .iter()
+            .min_by_key(|(_, (c, _))| *c)
+            .map(|(k, (_, img))| (k.clone(), (), shot_bytes(img)))
+        else {
+            break;
+        };
+        if st.cache.remove(&oldest_key).is_some() {
+            st.cache_bytes = st.cache_bytes.saturating_sub(oldest_bytes);
+        } else {
+            break;
+        }
+    }
+}
+
+fn cache_shot(st: &mut ShotState, rel: String, img: Arc<DecodedTile>) {
+    if let Some((_, old)) = st.cache.remove(&rel) {
+        st.cache_bytes = st.cache_bytes.saturating_sub(shot_bytes(&old));
+    }
+    st.lru_clock += 1;
+    let clk = st.lru_clock;
+    st.cache_bytes += shot_bytes(&img);
+    st.cache.insert(rel, (clk, img));
+    trim_shots(st);
 }
 
 pub struct ScreenshotCache {
@@ -250,6 +332,7 @@ impl ScreenshotCache {
             Mutex::new(ShotState {
                 cache: HashMap::new(),
                 lru_clock: 0,
+                cache_bytes: 0,
                 in_flight: HashSet::new(),
                 failed: HashSet::new(),
                 queue: VecDeque::new(),
@@ -393,19 +476,7 @@ fn shot_worker(
             let mut st = lock.lock().unwrap();
             st.in_flight.remove(&rel);
             if let Some(img) = decoded {
-                st.lru_clock += 1;
-                let clk = st.lru_clock;
-                st.cache.insert(rel, (clk, Arc::new(img)));
-                if st.cache.len() > MAX_MEM_SHOTS {
-                    if let Some(oldest) = st
-                        .cache
-                        .iter()
-                        .min_by_key(|(_, (c, _))| *c)
-                        .map(|(k, _)| k.clone())
-                    {
-                        st.cache.remove(&oldest);
-                    }
-                }
+                cache_shot(&mut st, rel, Arc::new(img));
                 drop(st);
                 if hwnd != 0 {
                     unsafe {
@@ -512,5 +583,56 @@ mod tests {
             worst <= TILE_QUEUE_MAX,
             "worst-case visible tiles {worst} exceeds queue cap {TILE_QUEUE_MAX}"
         );
+    }
+
+    #[test]
+    fn tile_budget_covers_visible_set_and_shrinks_for_small_views() {
+        for visible in 0..=MAX_MEM_TILES {
+            let budget = tile_budget_for_visible(visible);
+            assert!(budget >= visible, "budget {budget} below visible {visible}");
+            assert!(budget <= MAX_MEM_TILES);
+        }
+        // A small window showing roughly 30 tiles budgets far under the
+        // ceiling instead of retaining the full 320-tile working set.
+        assert!(tile_budget_for_visible(30) <= 80);
+        assert_eq!(tile_budget_for_visible(300), MAX_MEM_TILES);
+    }
+
+    #[test]
+    fn trim_tiles_evicts_least_recently_used_first() {
+        let key = |i: i32| TileKey { night: false, z: 8, x: i, y: 0 };
+        let tile = || Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![0] });
+        let mut cache: HashMap<TileKey, (u64, Arc<DecodedTile>)> =
+            (0..10).map(|i| (key(i), (i as u64, tile()))).collect();
+        trim_tiles(&mut cache, 4);
+        assert_eq!(cache.len(), 4);
+        for i in 6..10 {
+            assert!(cache.contains_key(&key(i)), "newest {i} kept");
+        }
+        assert!(!cache.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn shot_cache_trims_by_bytes_and_keeps_newest() {
+        let mut st = ShotState {
+            cache: HashMap::new(),
+            lru_clock: 0,
+            cache_bytes: 0,
+            in_flight: HashSet::new(),
+            failed: HashSet::new(),
+            queue: VecDeque::new(),
+            shutdown: false,
+        };
+        // Each fake shot decodes to about 1.2 MB, so only a few fit the budget.
+        for i in 0..10 {
+            let img = Arc::new(DecodedTile { width: 300, height: 1000, pixels: vec![0; 300_000] });
+            cache_shot(&mut st, format!("shot{i}.webp"), img);
+        }
+        assert!(st.cache_bytes <= MAX_SHOT_BYTES, "bytes {}", st.cache_bytes);
+        assert!(st.cache.len() < 10);
+        assert!(st.cache.contains_key("shot9.webp"));
+        assert!(!st.cache.contains_key("shot0.webp"));
+        let summed: usize = st.cache.values().map(|(_, img)| shot_bytes(img)).sum();
+        assert_eq!(summed, st.cache_bytes);
     }
 }
