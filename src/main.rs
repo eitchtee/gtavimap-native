@@ -1687,12 +1687,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
             ScreenToClient(hwnd, &mut pt);
             if pt.x < state.sidebar_w() {
-                let step = -delta / 120 * ROW_HEIGHT * 3;
+                // Touchpads send many small deltas (< 120): scale, don't divide first, or they round to 0.
+                let step = -delta * ROW_HEIGHT * 3 / 120;
                 state.list_scroll = (state.list_scroll + step).clamp(0, state.max_list_scroll());
                 state.invalidate();
             } else {
                 let (mx, my, mw, mh) = state.map_rect();
-                let zoom_step = if delta > 0 { 0.6 } else { -0.6 };
+                let zoom_step = delta as f64 / 120.0 * 0.6;
                 state.cam.zoom_at(
                     zoom_step,
                     (pt.x - mx) as f64,
