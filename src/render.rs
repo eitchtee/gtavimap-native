@@ -12,6 +12,28 @@ use std::collections::HashSet;
 pub const DAY_BG: u32 = 0x0054_9CB4;
 pub const NIGHT_BG: u32 = 0x0027_2962;
 
+/// Screen rect `(x0, y0, x1, y1)` for one tile. Both edges use `floor`, so
+/// horizontally adjacent tiles share the exact same boundary pixel column
+/// (right edge of one == left edge of the next): no 1 px overlap strip is
+/// drawn twice with a different sampling phase, which showed up as a
+/// shimmering seam at fractional zooms.
+fn tile_dst_rect(
+    lx: i32,
+    ly: i32,
+    tiles_per_side: i32,
+    wp: f64,
+    center_u: f64,
+    center_v: f64,
+    w: f64,
+    h: f64,
+) -> (i32, i32, i32, i32) {
+    let x0 = ((lx as f64 / tiles_per_side as f64 - center_u) * wp + w * 0.5).floor() as i32;
+    let y0 = ((ly as f64 / tiles_per_side as f64 - center_v) * wp + h * 0.5).floor() as i32;
+    let x1 = (((lx + 1) as f64 / tiles_per_side as f64 - center_u) * wp + w * 0.5).floor() as i32;
+    let y1 = (((ly + 1) as f64 / tiles_per_side as f64 - center_v) * wp + h * 0.5).floor() as i32;
+    (x0, y0, x1, y1)
+}
+
 pub struct PixelCanvas {
     pub width: usize,
     pub height: usize,
@@ -74,18 +96,16 @@ impl PixelCanvas {
                     y: ty,
                 };
 
-                let dst_x0 = ((lx as f64 / tiles_per_side as f64 - cam.center_u) * wp
-                    + w as f64 * 0.5)
-                    .floor() as i32;
-                let dst_y0 = ((ly as f64 / tiles_per_side as f64 - cam.center_v) * wp
-                    + h as f64 * 0.5)
-                    .floor() as i32;
-                let dst_x1 = (((lx + 1) as f64 / tiles_per_side as f64 - cam.center_u) * wp
-                    + w as f64 * 0.5)
-                    .ceil() as i32;
-                let dst_y1 = (((ly + 1) as f64 / tiles_per_side as f64 - cam.center_v) * wp
-                    + h as f64 * 0.5)
-                    .ceil() as i32;
+                let (dst_x0, dst_y0, dst_x1, dst_y1) = tile_dst_rect(
+                    lx,
+                    ly,
+                    tiles_per_side,
+                    wp,
+                    cam.center_u,
+                    cam.center_v,
+                    w as f64,
+                    h as f64,
+                );
 
                 if let Some(tile) = tiles.get_or_request(key) {
                     self.blit_tile_subrect(
@@ -520,6 +540,33 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_dst_rects_partition_without_overlap_or_gaps() {
+        // At fractional zooms (11.6, 12.8, 14.6 were reported flickering) adjacent
+        // tile rects must share edges exactly: right edge of lx == left edge of
+        // lx+1, and likewise vertically, for every tile row/column.
+        for zoom in [8.5, 11.0, 11.6, 12.8, 14.6, 16.5, 17.0] {
+            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom };
+            let tz = (zoom.round() as u32).clamp(BASE_ZOOM, 17);
+            let ts = 1_i32 << (tz - BASE_ZOOM);
+            let wp = cam.world_pixels();
+            for &(w, h) in &[(3840.0, 2160.0), (1280.0, 800.0), (801.0, 601.0)] {
+                for lx in 0..ts - 1 {
+                    let a = tile_dst_rect(lx, 0, ts, wp, cam.center_u, cam.center_v, w, h);
+                    let b = tile_dst_rect(lx + 1, 0, ts, wp, cam.center_u, cam.center_v, w, h);
+                    assert_eq!(a.2, b.0, "x seam at zoom {zoom} lx {lx} size {w}x{h}");
+                    assert!(a.2 > a.0, "positive width at zoom {zoom} lx {lx}");
+                }
+                for ly in 0..ts - 1 {
+                    let a = tile_dst_rect(0, ly, ts, wp, cam.center_u, cam.center_v, w, h);
+                    let b = tile_dst_rect(0, ly + 1, ts, wp, cam.center_u, cam.center_v, w, h);
+                    assert_eq!(a.3, b.1, "y seam at zoom {zoom} ly {ly} size {w}x{h}");
+                    assert!(a.3 > a.1, "positive height at zoom {zoom} ly {ly}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn cash_pin_draws_dollar_badge_on_icon_corner() {

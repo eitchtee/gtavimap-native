@@ -13,8 +13,16 @@ use zune_jpeg::JpegDecoder;
 
 const TILE_HOST: &str = "map-tiles.b-cdn.net";
 const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
-/// Keep at most 64 decoded 256x256 BGRA tiles (~16 MB max) in RAM so memory stays tiny.
-const MAX_MEM_TILES: usize = 64;
+/// Keep at most 320 decoded 256x256 BGRA tiles (~80 MB worst case) in RAM.
+/// A maximized 4K view at a fractional zoom (tiles ~181 px on screen) needs
+/// roughly 300 visible tiles; a smaller cap thrashes: visible tiles evict
+/// each other and flip between sharp tiles and stretched parent fallbacks
+/// on every repaint. Small windows never fill the cache, so the cap only
+/// costs memory when the view actually needs the tiles.
+const MAX_MEM_TILES: usize = 320;
+/// Pending tile requests; must exceed the largest visible tile count too,
+/// or queued tiles get dropped and re-requested on every repaint.
+const TILE_QUEUE_MAX: usize = 512;
 const MAX_MEM_SHOTS: usize = 32;
 const WORKER_THREADS: usize = 4;
 const SHOT_WORKERS: usize = 4;
@@ -95,7 +103,7 @@ impl TileManager {
             st.in_flight.insert(key);
             // Push to front so most recently visible tiles load first.
             st.queue.push_front(key);
-            if st.queue.len() > 64 {
+            if st.queue.len() > TILE_QUEUE_MAX {
                 if let Some(dropped) = st.queue.pop_back() {
                     st.in_flight.remove(&dropped);
                 }
@@ -459,4 +467,50 @@ fn decode_webp_bgra(bytes: &[u8]) -> Option<DecodedTile> {
         height: dh,
         pixels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coords::{Camera, BASE_ZOOM as CZOOM};
+
+    /// Tiles draw_tiles would touch for a viewport: same span math as render.rs.
+    fn visible_tiles(w: f64, h: f64, cam: &Camera) -> usize {
+        let tz = (cam.zoom.round() as u32).clamp(CZOOM, 17);
+        let ts = (1_i32 << (tz - CZOOM)) as f64;
+        let (u0, v0) = cam.viewport_to_uv(0.0, 0.0, w, h);
+        let (u1, v1) = cam.viewport_to_uv(w, h, w, h);
+        let lx0 = ((u0 * ts).floor() as i32).max(0);
+        let lx1 = ((u1 * ts).floor() as i32).min(ts as i32 - 1);
+        let ly0 = ((v0 * ts).floor() as i32).max(0);
+        let ly1 = ((v1 * ts).floor() as i32).min(ts as i32 - 1);
+        if lx1 < lx0 || ly1 < ly0 {
+            0
+        } else {
+            ((lx1 - lx0 + 1) * (ly1 - ly0 + 1)) as usize
+        }
+    }
+
+    #[test]
+    fn cache_and_queue_caps_cover_worst_case_visible_tiles() {
+        // Regression: at 64 tiles / 64 queued, a maximized 4K view needed
+        // 180-300 tiles, so tiles evicted and re-requested every repaint and
+        // the map flickered between sharp tiles and parent fallbacks.
+        let mut worst = 0usize;
+        for zoom_tenths in 80..=170 {
+            let zoom = zoom_tenths as f64 / 10.0;
+            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom };
+            for &(w, h) in &[(3840.0, 2160.0), (3504.0, 2134.0), (2560.0, 1440.0)] {
+                worst = worst.max(visible_tiles(w, h, &cam));
+            }
+        }
+        assert!(
+            worst <= MAX_MEM_TILES,
+            "worst-case visible tiles {worst} exceeds cache cap {MAX_MEM_TILES}"
+        );
+        assert!(
+            worst <= TILE_QUEUE_MAX,
+            "worst-case visible tiles {worst} exceeds queue cap {TILE_QUEUE_MAX}"
+        );
+    }
 }
