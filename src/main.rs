@@ -2335,7 +2335,7 @@ fn main() {
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
 
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
