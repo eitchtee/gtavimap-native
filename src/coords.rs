@@ -131,6 +131,36 @@ where
     best.map(|(id, _)| id)
 }
 
+/// Nearest point inside the player's aim cone (`max_angle_deg` half-angle around the unit
+/// forward vector, at most `max_range` away). Picking the nearest means stacked points
+/// trade places as the player moves, instead of one hiding the others.
+pub fn aimed_point<I>(
+    points: I,
+    x: f64,
+    y: f64,
+    fwd_x: f64,
+    fwd_y: f64,
+    max_range: f64,
+    max_angle_deg: f64,
+) -> Option<usize>
+where
+    I: IntoIterator<Item = (usize, f64, f64)>,
+{
+    let min_cos = max_angle_deg.to_radians().cos();
+    let mut best: Option<(usize, f64)> = None;
+    for (id, px, py) in points {
+        let (dx, dy) = (px - x, py - y);
+        let d = dx.hypot(dy);
+        if d > max_range || d < 1e-9 || (dx * fwd_x + dy * fwd_y) / d < min_cos {
+            continue;
+        }
+        if best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((id, d));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 /// Player breadcrumb trail: the last 250 positions, recorded only after moving
 /// at least `TRAIL_MIN_MOVE_M` metres; a jump of over `TRAIL_RESET_M` metres
 /// (teleport / session change) starts a fresh trail.
@@ -212,6 +242,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aimed_point_picks_nearest_inside_cone() {
+        // Facing North (+y): 0 is ahead/far, 1 ahead/near, 2 behind, 3 off to the side.
+        let pts = [(0, 0.0, 100.0), (1, 2.0, 30.0), (2, 0.0, -5.0), (3, 20.0, 5.0)];
+        assert_eq!(aimed_point(pts, 0.0, 0.0, 0.0, 1.0, 500.0, 15.0), Some(1));
+        assert_eq!(aimed_point(pts, 0.0, 0.0, 0.0, 1.0, 20.0, 15.0), None);
+        // Turning East picks up the side point.
+        assert_eq!(aimed_point(pts, 0.0, 0.0, 1.0, 0.0, 500.0, 15.0), Some(3));
+    }
 
     #[test]
     fn game_to_uv_maps_known_markers_inside_map() {

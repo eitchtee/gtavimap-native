@@ -117,6 +117,11 @@ pub struct UserProgress {
     /// User pins; missing in progress.json files from before v0.4.0.
     #[serde(default)]
     pub custom_pins: Vec<CustomPin>,
+    #[serde(default)]
+    pub auto_open: bool,
+    /// Auto-open aims with the character instead of the camera.
+    #[serde(default)]
+    pub aim_with_player: bool,
 }
 
 impl Default for UserProgress {
@@ -131,6 +136,8 @@ impl Default for UserProgress {
             zoom: None,
             seen_follow_tip: false,
             custom_pins: Vec::new(),
+            auto_open: false,
+            aim_with_player: false,
         }
     }
 }

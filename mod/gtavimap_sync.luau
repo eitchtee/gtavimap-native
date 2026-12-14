@@ -4,6 +4,7 @@
 -- under-the-bridge flights and gang operations, and which unique weapons the player owns
 -- (inventory queries, as LootGoblinTracker does), and stores the ids that are done in
 -- scripts/.data/gtavimap_sync.json ("done_json"). GTAVIMap maps each id to its pin.
+-- It also stores the camera yaw ("cam_yaw", degrees) so GTAVIMap's auto-open aims where you look.
 --
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\).
 --
@@ -189,7 +190,29 @@ local function finish_sweep()
     sweep = {}
 end
 
-vise.on_tick(function()
+local CAM_WRITE_INTERVAL = 0.1 -- s; each storage.set rewrites the file
+local cam_clock = 0
+local last_yaw: number? = nil
+
+-- Store the camera yaw when it turned by at least 1 degree, at most 10 times a second.
+local function write_cam_yaw(dt: number)
+    cam_clock += dt
+    if cam_clock < CAM_WRITE_INTERVAL then
+        return
+    end
+    cam_clock = 0
+    local ok, _, _, yaw = pcall(vise.native.call, "CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
+    if not ok or type(yaw) ~= "number" or yaw ~= yaw then
+        return
+    end
+    yaw = math.deg(yaw) -- GTA VI returns radians (verified live), unlike GTA V's degrees
+    if last_yaw == nil or math.abs((yaw - last_yaw + 180) % 360 - 180) >= 1 then
+        last_yaw = yaw
+        vise.storage.set("cam_yaw", string.format("%.1f", yaw))
+    end
+end
+
+vise.on_tick(function(dt)
     if not vise.native.available() then
         return
     end
@@ -198,6 +221,7 @@ vise.on_tick(function()
         cursor, sweep = 1, {} -- not in play (menu / loading): restart the sweep once back
         return
     end
+    write_cam_yaw(dt)
     if cursor == 1 then
         refresh_inventories(ped)
     end

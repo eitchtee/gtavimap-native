@@ -10,14 +10,14 @@ mod save;
 mod tiles;
 
 use coords::{
-    distance_m, format_distance, hit_test, nearest_point, route_distance_m, Camera, PlayerTrail,
+    aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, Camera, PlayerTrail,
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, MapData,
     UserProgress, MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
-use live::{ram_category_matches, LiveTracker};
+use live::{ram_category_matches, LivePlayer, LiveTracker};
 use render::{rgb_to_colorref, PixelCanvas};
 use save::{
     load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
@@ -86,6 +86,10 @@ const BTN_TOGGLE_SIDEBAR: u32 = 7;
 const BTN_FOLLOW: u32 = 8;
 const BTN_TRAIL: u32 = 9;
 const BTN_NEAREST: u32 = 10;
+const BTN_AUTO_OPEN: u32 = 11;
+const BTN_AIM_MODE: u32 = 12;
+const MENU_AIM_CAMERA: usize = 1;
+const MENU_AIM_PLAYER: usize = 2;
 
 /// Result handed from a background save-sync thread to the UI thread.
 struct PendingSaveSync {
@@ -170,6 +174,10 @@ struct AppState {
     trail: PlayerTrail,
     show_trail: bool,
     custom_pins: Vec<CustomPin>,
+    /// While following, show the marker the player is heading towards without alt-tabbing.
+    auto_open: bool,
+    aimed_marker: Option<usize>,
+    aim_camera: bool,
 }
 
 impl AppState {
@@ -248,6 +256,98 @@ impl AppState {
             h: 28,
             label: "Nearest (N)",
         }
+    }
+
+    fn auto_open_btn_rect(&self) -> BtnRect {
+        let nb = self.nearest_btn_rect();
+        BtnRect {
+            id: BTN_AUTO_OPEN,
+            x: nb.x + nb.w + 8,
+            y: 8,
+            w: 116,
+            h: 28,
+            label: "Auto-open (A)",
+        }
+    }
+
+    fn aim_mode_btn_rect(&self) -> BtnRect {
+        let ab = self.auto_open_btn_rect();
+        BtnRect {
+            id: BTN_AIM_MODE,
+            x: ab.x + ab.w + 4,
+            y: 8,
+            w: 84,
+            h: 28,
+            label: if self.aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
+        }
+    }
+
+    /// Direction auto-open aims along and the map arrow points: the camera (from the VISE mod) or the character.
+    fn aim_dir(&self, p: &LivePlayer) -> (f64, f64) {
+        match self.live.cam_fwd {
+            Some(fwd) if self.aim_camera => fwd,
+            _ => (p.fwd_x, p.fwd_y),
+        }
+    }
+
+    fn show_aim_menu(&mut self) {
+        let b = self.aim_mode_btn_rect();
+        let mut pt = POINT { x: b.x, y: b.y + b.h };
+        let cam_txt = to_wide("Track camera (needs VISE mod)");
+        let ped_txt = to_wide("Track player");
+        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let picked = unsafe {
+            ClientToScreen(self.hwnd, &mut pt);
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING | check(self.aim_camera), MENU_AIM_CAMERA, cam_txt.as_ptr());
+            AppendMenuW(menu, MF_STRING | check(!self.aim_camera), MENU_AIM_PLAYER, ped_txt.as_ptr());
+            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, ptr::null());
+            DestroyMenu(menu);
+            id as usize
+        };
+        if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
+            self.aim_camera = picked == MENU_AIM_CAMERA;
+            self.update_aimed();
+            self.save_progress();
+            self.invalidate();
+        }
+    }
+
+    fn toggle_auto_open(&mut self) {
+        self.auto_open = !self.auto_open;
+        self.update_aimed();
+        self.save_progress();
+        self.invalidate();
+    }
+
+    /// Recompute the marker ahead of the player; returns true when it changed.
+    fn update_aimed(&mut self) -> bool {
+        let next = match (&self.live.player, self.auto_open && self.follow_player) {
+            (Some(p), true) => {
+                let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
+                    let cat = &self.data.categories[m.cat_idx];
+                    let hidden = self.hide_collected
+                        && self.collected.contains(&m.key)
+                        && !is_permanent_category(cat);
+                    (self.enabled_cats.contains(&cat.key) && !hidden)
+                        .then_some((i, m.game_x, m.game_y))
+                });
+                let (fx, fy) = self.aim_dir(p);
+                aimed_point(pts, p.x, p.y, fx, fy, 500.0, 15.0)
+            }
+            _ => None,
+        };
+        if next == self.aimed_marker {
+            return false;
+        }
+        self.aimed_marker = next;
+        if let Some(mi) = next {
+            let shot = &self.data.markers[mi].screenshot;
+            if !shot.is_empty() {
+                let _ = self.screenshots.get_or_request(shot);
+            }
+        }
+        true
     }
 
     fn route_points(&self) -> Vec<(f64, f64)> {
@@ -343,6 +443,8 @@ impl AppState {
             zoom: Some(self.cam.zoom),
             seen_follow_tip: self.seen_follow_tip,
             custom_pins: self.custom_pins.clone(),
+            auto_open: self.auto_open,
+            aim_with_player: !self.aim_camera,
         };
         let _ = p.save(&self.progress_path);
     }
@@ -447,6 +549,7 @@ impl AppState {
                 self.enabled_cats =
                     migrate_enabled_categories(&self.enabled_cats, &map_data.categories);
                 self.data = map_data;
+                self.aimed_marker = None;
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
@@ -835,6 +938,14 @@ impl AppState {
             self.jump_to_nearest_uncollected();
             return;
         }
+        if !right_click && hit_rect(self.auto_open_btn_rect(), x, y) {
+            self.toggle_auto_open();
+            return;
+        }
+        if !right_click && hit_rect(self.aim_mode_btn_rect(), x, y) {
+            self.show_aim_menu();
+            return;
+        }
 
         let sw = self.sidebar_w();
         if x < sw {
@@ -924,7 +1035,7 @@ impl AppState {
                 &self.enabled_cats,
                 &self.collected,
                 self.hide_collected,
-                self.hovered_marker,
+                self.hovered_marker.or(self.aimed_marker),
                 self.selected_marker,
             );
             if self.show_trail {
@@ -932,7 +1043,9 @@ impl AppState {
             }
             self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
             if let Some(ref p) = self.live.player {
-                self.canvas.draw_player(&self.cam, p);
+                let mut shown = p.clone();
+                (shown.fwd_x, shown.fwd_y) = self.aim_dir(p);
+                self.canvas.draw_player(&self.cam, &shown);
             }
 
             let bmi = BITMAPINFO {
@@ -983,6 +1096,8 @@ impl AppState {
             draw_button(mem_dc, trb, self.show_trail, self.font_small);
             let nb = self.nearest_btn_rect();
             draw_button(mem_dc, nb, false, self.font_small);
+            draw_button(mem_dc, self.auto_open_btn_rect(), self.auto_open, self.font_small);
+            draw_button(mem_dc, self.aim_mode_btn_rect(), false, self.font_small);
             if self.custom_pins.len() >= 2 {
                 let rw = 196;
                 let rx = mx + mw - rw - 8;
@@ -1021,7 +1136,10 @@ impl AppState {
 
             // 3. Hover tooltip card over map
             if let Some(mi) = self.hovered_marker {
-                self.draw_tooltip(mem_dc, mi, mx, my, mw, mh);
+                self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, false);
+            }
+            if let Some(mi) = self.aimed_marker.filter(|&mi| Some(mi) != self.hovered_marker) {
+                self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, true);
             }
 
             // 4. Sidebar panel
@@ -1205,7 +1323,7 @@ impl AppState {
         DeleteObject(rgn);
     }
 
-    unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32) {
+    unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
         let m = &self.data.markers[mi];
         let cat = &self.data.categories[m.cat_idx];
         let found = self.collected.contains(&m.key);
@@ -1302,7 +1420,10 @@ impl AppState {
 
         let mut tx = self.mouse_x + 16;
         let mut ty = self.mouse_y + 16;
-        if tx + card_w > mx + mw - 8 {
+        if bottom_right {
+            tx = mx + mw - card_w - 8;
+            ty = (my + mh - card_h - 8).max(my + 44);
+        } else if tx + card_w > mx + mw - 8 {
             tx = (self.mouse_x - card_w - 14).max(mx + 8);
         }
         if ty + card_h > my + mh - 8 {
@@ -1397,7 +1518,13 @@ impl AppState {
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         draw_text_line(
             hdc,
-            if found { "Left-click to mark unfound" } else { "Left-click to mark found" },
+            if bottom_right {
+                "Ahead of you · A turns auto-open off"
+            } else if found {
+                "Left-click to mark unfound"
+            } else {
+                "Left-click to mark found"
+            },
             tx + pad,
             y,
             tx + card_w - pad,
@@ -1604,6 +1731,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         dirty = true;
                     }
+                    if state.update_aimed() {
+                        dirty = true;
+                    }
                     if state.follow_player
                         && ((state.cam.center_u - pu).abs() > 1e-6
                             || (state.cam.center_v - pv).abs() > 1e-6)
@@ -1615,6 +1745,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 } else {
                     state.auto_followed_session = false;
+                    dirty |= state.update_aimed();
                 }
                 if dirty {
                     state.invalidate();
@@ -1649,11 +1780,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let fb = state.follow_btn_rect();
             let trb = state.trail_btn_rect();
             let nb = state.nearest_btn_rect();
+            let ab = state.auto_open_btn_rect();
+            let amb = state.aim_mode_btn_rect();
             if x >= state.sidebar_w()
                 && !hit_rect(tb, x, y)
                 && !hit_rect(fb, x, y)
                 && !hit_rect(trb, x, y)
                 && !hit_rect(nb, x, y)
+                && !hit_rect(ab, x, y)
+                && !hit_rect(amb, x, y)
                 && y < state.win_h - STATUS_HEIGHT
             {
                 state.dragging = true;
@@ -1823,6 +1958,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 0x4E => {
                     // N -> Jump camera to nearest uncollected marker in enabled categories
                     state.jump_to_nearest_uncollected();
+                }
+                0x41 => {
+                    // A -> Toggle auto-open of the marker ahead while following
+                    state.toggle_auto_open();
                 }
                 0x58 => {
                     // X -> Clear custom pins / route
@@ -2013,6 +2152,9 @@ fn main() {
         trail: PlayerTrail::default(),
         show_trail: true,
         custom_pins: progress.custom_pins.clone(),
+        auto_open: progress.auto_open,
+        aimed_marker: None,
+        aim_camera: !progress.aim_with_player,
     });
 
     state.live.poll();
