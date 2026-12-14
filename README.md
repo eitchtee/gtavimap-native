@@ -19,6 +19,7 @@ https://fluxer.com/channels/1578808364215840768/1580864011774197761
 - Weapon, vehicle, gang and `Other` pins are split by subtype (unique weapons vs pickups, vehicle requests/spawns, Wyman cars, shipwrecks, car meets, ...); saved category toggles from older versions carry over.
 - Live 250-point breadcrumb trail (`T`, `Shift+T` clears), nearest-uncollected jump (`N`), auto-open (`A`: while Following, a card in the bottom-right shows the nearest marker up to 500 m away and within 15° of where you aim, and rings it on the map; the menu beside the button picks whether you aim with the camera, which needs the VISE mod, or with your character, and the map arrow points the same way), and custom pins with a route-distance line (`Shift` + right-click drops a pin, `X` clears).
 - Hotkeys: search (`F`), jump to first search result (`Enter`), solo category (right-click), hide found (`H`), toggle Day/Night (`D`), follow player (`G`), breadcrumb trail (`T`, `Shift+T` clears), nearest uncollected (`N`), auto-open (`A`), clear custom pins (`X`), reset camera (`R`), collapse sidebar (`Tab`).
+- Font size slider in the sidebar (75% to 250%, saved in `progress.json`) scales all interface text, list rows, and the status bar. Handy at TV distance where Windows display scaling renders inconsistently between apps.
 
 ## What it tracks
 

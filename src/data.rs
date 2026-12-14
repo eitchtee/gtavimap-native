@@ -122,6 +122,13 @@ pub struct UserProgress {
     /// Auto-open aims with the character instead of the camera.
     #[serde(default)]
     pub aim_with_player: bool,
+    /// UI text scale from the font size slider; missing in older files.
+    #[serde(default = "default_text_scale")]
+    pub text_scale: f32,
+}
+
+fn default_text_scale() -> f32 {
+    1.0
 }
 
 impl Default for UserProgress {
@@ -138,6 +145,7 @@ impl Default for UserProgress {
             custom_pins: Vec::new(),
             auto_open: false,
             aim_with_player: false,
+            text_scale: 1.0,
         }
     }
 }
