@@ -13,18 +13,37 @@ const DATA_HOST: &str = "fbritoferreira.github.io";
 const DATA_PREFIX: &str = "/gta6/";
 const RPF_HOST: &str = "jeanropke.github.io";
 const RPF_SNAP_MAX_M: f64 = 25.0;
+const RPF_SNAP_WIDE_M: f64 = 120.0;
 
-const RPF_SNAP_SOURCES: &[(&str, &[&str])] = &[
-    ("scoop", &["native-scoop-containers.json"]),
-    ("doubloon", &["native-doubloons.json"]),
-    ("flamingo", &["native-cocaine-flamingos.json"]),
-    ("watch", &["native-luxury-watches.json"]),
-    ("magazine", &["native-magazine-collections.json", "native-style-magazines.json"]),
-    ("bookswap", &["native-book-swaps.json"]),
-    ("mural", &["native-1010-murals.json"]),
-    ("waink", &["native-scanning-collections.json"]),
-    ("streetart", &["native-scanning-collections.json"]),
-    ("card", &["native-collectible-cards.json"]),
+/// Open Map kind -> native files/groups and snap radius. Wide radii are only for
+/// sparse categories whose community pins were measured 15-100 m from game data.
+const RPF_SNAP_SOURCES: &[(&str, &[(&str, &[&str])], f64)] = &[
+    ("scoop", &[("native-scoop-containers.json", &["native_scoop_containers"])], RPF_SNAP_MAX_M),
+    ("doubloon", &[("native-doubloons.json", &["native_doubloons"])], RPF_SNAP_MAX_M),
+    ("flamingo", &[("native-cocaine-flamingos.json", &["native_cocaine_flamingos"])], RPF_SNAP_MAX_M),
+    ("watch", &[("native-luxury-watches.json", &["native_luxury_watches"])], RPF_SNAP_MAX_M),
+    ("magazine", &[("native-magazine-collections.json", &[]), ("native-style-magazines.json", &[])], RPF_SNAP_MAX_M),
+    ("bookswap", &[("native-book-swaps.json", &["native_book_swaps"])], RPF_SNAP_MAX_M),
+    ("mural", &[("native-1010-murals.json", &["native_1010_murals"])], RPF_SNAP_MAX_M),
+    ("waink", &[("native-scanning-collections.json", &["native_waink_landmarks", "native_waink_curiosities", "native_waink_sculptures", "native_waink_peewees_billboards", "native_waink_no_flusher_tags"])], RPF_SNAP_MAX_M),
+    ("streetart", &[("native-scanning-collections.json", &["native_ahol_street_art"])], RPF_SNAP_MAX_M),
+    ("card", &[("native-collectible-cards.json", &[])], RPF_SNAP_MAX_M),
+    ("safe", &[("native-safes-vehicles.json", &["native_keypad_safes"])], RPF_SNAP_MAX_M),
+    ("stunt", &[("native-stunt-jumps.json", &["native_stunt_jumps"])], RPF_SNAP_WIDE_M),
+    ("bridge", &[("native-aerial-stunts.json", &["native_under_bridges"])], RPF_SNAP_WIDE_M),
+    ("knife", &[("native-aerial-stunts.json", &["native_knife_flights"])], RPF_SNAP_WIDE_M),
+    ("kittylab", &[("native-catalog-locations.json", &["kitty_litter_labs"])], RPF_SNAP_WIDE_M),
+    ("payday", &[("native-shop-regions.json", &["native_region_payday_loans"])], RPF_SNAP_MAX_M),
+    ("hoop", &[("native-catalog-locations.json", &["native_world_basketball_hoops"]), ("native-world-activities.json", &["native_world_basketball_hoops"])], RPF_SNAP_MAX_M),
+    ("towatm", &[("native-world-activities.json", &["atm_towables"])], RPF_SNAP_MAX_M),
+    ("underwater", &[("native-scanning-collections.json", &["native_underwater_discoveries"])], RPF_SNAP_WIDE_M),
+    ("playlist", &[("native-scanning-collections.json", &["native_unique_playlists"])], RPF_SNAP_MAX_M),
+    ("meditation", &[("native-catalog-locations.json", &["native_meditations"])], RPF_SNAP_WIDE_M),
+    ("meteorite", &[("native-catalog-locations.json", &["native_meteorites"])], RPF_SNAP_WIDE_M),
+    ("fishing", &[("native-fishing-hotspots.json", &["native_fishing_hotspots"])], RPF_SNAP_MAX_M),
+    ("basejump", &[("native-base-jumps.json", &["native_base_jumps"])], RPF_SNAP_MAX_M),
+    ("gang", &[("native-operation-regions.json", &[])], RPF_SNAP_MAX_M),
+    ("gang-compound", &[("native-criminal-compounds.json", &[])], RPF_SNAP_MAX_M),
 ];
 
 #[derive(Debug, Clone)]
@@ -490,12 +509,17 @@ fn fetch_or_cache_rpf(
     Some(bytes)
 }
 
-fn parse_rpf_points(bytes: &[u8]) -> Vec<(f64, f64)> {
+fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Vec<(f64, f64)> {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
     let mut pts = Vec::new();
     let mut push_group = |obj: &serde_json::Value| {
+        if !groups.is_empty()
+            && obj.get("key").and_then(|k| k.as_str()).is_none_or(|k| !groups.contains(&k))
+        {
+            return;
+        }
         if let Some(arr) = obj.get("markers").and_then(|m| m.as_array()) {
             for m in arr {
                 if let (Some(x), Some(y)) = (
@@ -575,22 +599,22 @@ fn snap_to_rpf_coords(
     data: &mut MapData,
     force_refresh: bool,
 ) {
-    let mut file_cache: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
-    for &(kind, files) in RPF_SNAP_SOURCES {
+    let mut file_cache: HashMap<(&str, &[&str]), Vec<(f64, f64)>> = HashMap::new();
+    for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
         let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
             continue;
         };
         let mut rpf_pts = Vec::new();
-        for &f in files {
-            let pts = file_cache.entry(f).or_insert_with(|| {
+        for &(f, groups) in files {
+            let pts = file_cache.entry((f, groups)).or_insert_with(|| {
                 fetch_or_cache_rpf(client, cache_dir, f, force_refresh)
-                    .map(|b| parse_rpf_points(&b))
+                    .map(|b| parse_rpf_points(&b, groups))
                     .unwrap_or_default()
             });
             rpf_pts.extend_from_slice(pts);
         }
         let indices = data.categories[cat_idx].marker_indices.clone();
-        snap_category_1to1(&mut data.markers, &indices, &rpf_pts, RPF_SNAP_MAX_M, kind == "card");
+        snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
     }
 }
 
@@ -1112,6 +1136,37 @@ mod tests {
         assert!((markers[0].game_x - (-6349.0)).abs() < 0.01);
         assert!((markers[2].game_x - (-6400.0)).abs() < 0.01);
         assert!((markers[3].game_x - (-6342.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn rpf_points_can_be_limited_to_the_requested_native_groups() {
+        let bytes = br#"[
+            {"key":"native_under_bridges","markers":[{"x":1.0,"y":2.0}]},
+            {"key":"native_knife_flights","markers":[{"x":3.0,"y":4.0}]}
+        ]"#;
+        assert_eq!(parse_rpf_points(bytes, &["native_under_bridges"]), vec![(1.0, 2.0)]);
+        assert_eq!(parse_rpf_points(bytes, &[]), vec![(1.0, 2.0), (3.0, 4.0)]);
+    }
+
+    #[test]
+    fn native_snap_sources_cover_offsets_measured_across_the_dataset() {
+        let source = |kind: &str| {
+            RPF_SNAP_SOURCES
+                .iter()
+                .find(|(k, _, _)| *k == kind)
+                .unwrap_or_else(|| panic!("missing native snap source for {kind}"))
+        };
+        let safe = source("safe");
+        assert!(safe.1.iter().any(|(file, groups)| {
+            *file == "native-safes-vehicles.json" && groups.contains(&"native_keypad_safes")
+        }));
+        assert_eq!(safe.2, 25.0);
+        for kind in ["stunt", "bridge", "knife", "kittylab", "underwater", "meteorite"] {
+            assert!(source(kind).2 >= 100.0, "{kind} needs its measured wide snap radius");
+        }
+        for kind in ["hoop", "towatm", "payday", "basejump"] {
+            let _ = source(kind);
+        }
     }
 
     #[test]
