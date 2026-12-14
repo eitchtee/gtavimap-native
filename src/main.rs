@@ -10,7 +10,8 @@ mod save;
 mod tiles;
 
 use coords::{
-    aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, Camera, PlayerTrail,
+    aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, uv_to_game,
+    Camera, PlayerTrail,
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, MapData,
@@ -23,7 +24,7 @@ use save::{
     load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -35,7 +36,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -186,6 +188,7 @@ struct AppState {
     search_hwnd: HWND,
     slider_hwnd: HWND,
     text_scale: f32,
+    waypoint: Option<(f64, f64)>,
     font_regular: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
@@ -541,6 +544,48 @@ impl AppState {
         }
     }
 
+    /// Double-click on the map: hand the coords to the VISE waypoint bridge
+    /// script, which hot-reloads and places the in-game waypoint. The app
+    /// itself stays read-only; without the mod nothing happens in game.
+    fn set_waypoint(&mut self, gx: f64, gy: f64) {
+        match self.live.waypoint_script_path() {
+            Some(path) => match write_waypoint_request(&path, gx, gy, false) {
+                Ok(()) => {
+                    self.waypoint = Some((gx, gy));
+                    self.save_progress();
+                    self.loading_msg =
+                        format!("Waypoint requested at ({:.0}, {:.0}) via VISE mod", gx, gy)
+                }
+                Err(e) => self.loading_msg = format!("Waypoint write failed: {e}"),
+            },
+            None => {
+                self.loading_msg =
+                    "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Delete key: drop the app pin and ask the mod to clear the in-game one.
+    fn clear_waypoint(&mut self) {
+        if self.waypoint.is_none() {
+            return;
+        }
+        self.waypoint = None;
+        match self.live.waypoint_script_path() {
+            Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
+                Ok(()) => self.loading_msg = "Waypoint cleared".into(),
+                Err(e) => self.loading_msg = format!("Waypoint clear failed: {e}"),
+            },
+            None => {
+                self.loading_msg =
+                    "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
+            }
+        }
+        self.save_progress();
+        self.invalidate();
+    }
+
     fn add_custom_pin_at(&mut self, u: f64, v: f64) {
         if self.custom_pins.len() >= MAX_CUSTOM_PINS {
             self.loading_msg = format!("Pin limit reached ({MAX_CUSTOM_PINS}); press X to clear");
@@ -621,6 +666,7 @@ impl AppState {
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
             text_scale: self.text_scale,
+            waypoint: self.waypoint,
         };
         let _ = p.save(&self.progress_path);
     }
@@ -1228,6 +1274,10 @@ impl AppState {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
             self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
+            if let Some((gx, gy)) = self.waypoint {
+                self.canvas
+                    .draw_waypoint(&self.cam, gx, gy, self.scaled(9).max(6));
+            }
             if let Some(ref p) = self.live.player {
                 let mut shown = p.clone();
                 (shown.fwd_x, shown.fwd_y) = self.aim_dir(p);
@@ -1780,7 +1830,7 @@ impl AppState {
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         let right_msg = format!(
-            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | N: Nearest | Tab: Panel",
+            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | Dbl-click: Waypoint | Del: Clear WP | N: Nearest | Tab: Panel",
             self.cam.zoom
         );
         draw_text_line(hdc, &right_msg, self.win_w / 2 + 126, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
@@ -1855,6 +1905,74 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 }
 
+/// The waypoint bridge script with the clicked coordinates baked in. VISE
+/// hot-reloads it on change and the fresh copy places the waypoint once.
+/// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
+fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
+    format!(
+        r##"--!strict
+-- GTAVIMap waypoint bridge for VISE v0.4.x (GTA VI 1.0.2.1).
+-- GTAVIMap rewrites this file when you double-click its map (or press Delete
+-- to clear), with the requested coordinates baked in below. VISE hot-reloads
+-- it, and the fresh copy acts once on its first tick. The shipped copy is
+-- disabled.
+--
+-- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\,
+-- LarpCity: bin\scripts\), next to gtavimap_sync.luau.
+local ENABLED = true
+local CLEAR_WAYPOINT = {clear}
+local WAYPOINT_X = {gx:.1}
+local WAYPOINT_Y = {gy:.1}
+
+if ENABLED then
+    local done = false
+    vise.on_tick(function()
+        if done or not vise.native.available() then
+            return
+        end
+        if CLEAR_WAYPOINT then
+            local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
+            done = true
+            vise.log("gtavimap_waypoint: cleared ok=" .. tostring(ok))
+            return
+        end
+        local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+        if not ok_ped or type(ped) ~= "string" then
+            return
+        end
+        local ok_pos, _, _, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+        local z = if ok_pos and type(pz) == "number" then pz else 0.0
+        local ok = pcall(
+            vise.native.call,
+            "HUD::_SET_NEW_WAYPOINT_AT_COORD",
+            "f32,f32,f32,i32->",
+            WAYPOINT_X,
+            WAYPOINT_Y,
+            z,
+            0
+        )
+        done = true
+        vise.log("gtavimap_waypoint: set (" .. tostring(WAYPOINT_X) .. ", " .. tostring(WAYPOINT_Y) .. ") ok=" .. tostring(ok))
+    end)
+end
+"##
+    )
+}
+
+/// Atomically replace the bridge script (temp file plus rename in the same
+/// folder, so the VISE watcher sees one clean change).
+fn write_waypoint_request(path: &Path, gx: f64, gy: f64, clear: bool) -> std::io::Result<()> {
+    let tmp = path.with_file_name("gtavimap_waypoint.luau.tmp");
+    std::fs::write(&tmp, waypoint_script(gx, gy, clear))?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 unsafe fn make_font(height: i32, bold: bool) -> HFONT {
     let face = to_wide("Segoe UI");
     CreateFontW(
@@ -1921,6 +2039,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                // The game's own destination wins over the pin we last sent:
+                // adopt whatever the mod reports (within a metre of rounding),
+                // including a cleared destination set inside the game.
+                if let Some(reported) = state.live.mod_waypoint {
+                    let matches = match (state.waypoint, reported) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+                        }
+                        _ => false,
+                    };
+                    if !matches {
+                        state.waypoint = reported;
+                        state.save_progress();
+                        dirty = true;
+                    }
+                }
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
@@ -2018,6 +2153,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 SetCapture(hwnd);
             } else {
                 state.handle_click(x, y, false);
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            let tb = state.toggle_btn_rect();
+            let fb = state.follow_btn_rect();
+            let trb = state.trail_btn_rect();
+            let nb = state.nearest_btn_rect();
+            let ab = state.auto_open_btn_rect();
+            let amb = state.aim_mode_btn_rect();
+            if x >= state.sidebar_w()
+                && y < state.win_h - state.status_height()
+                && !hit_rect(tb, x, y)
+                && !hit_rect(fb, x, y)
+                && !hit_rect(trb, x, y)
+                && !hit_rect(nb, x, y)
+                && !hit_rect(ab, x, y)
+                && !hit_rect(amb, x, y)
+            {
+                let (mx, my, mw, mh) = state.map_rect();
+                let (u, v) = state
+                    .cam
+                    .viewport_to_uv((x - mx) as f64, (y - my) as f64, mw as f64, mh as f64);
+                let (gx, gy) = uv_to_game(u, v);
+                state.set_waypoint(gx, gy);
             }
             0
         }
@@ -2123,6 +2285,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.selected_marker = None;
                     state.invalidate();
                 }
+                x if x == VK_DELETE => {
+                    state.clear_waypoint();
+                }
                 x if x == VK_RETURN => {
                     // Jump to first matched marker if searching
                     if let Some(ListRow::Marker(mi)) = state.list_rows.iter().find(|r| matches!(r, ListRow::Marker(_))) {
@@ -2227,7 +2392,7 @@ fn main() {
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
 
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -2346,6 +2511,7 @@ fn main() {
         search_hwnd,
         slider_hwnd,
         text_scale,
+        waypoint: progress.waypoint,
         font_regular,
         font_bold,
         font_small,
@@ -2485,9 +2651,39 @@ mod font_scale_tests {
         let p: UserProgress =
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null}"#).unwrap();
         assert_eq!(p.text_scale, 1.0);
+        assert_eq!(p.waypoint, None);
         let p: UserProgress =
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null,"text_scale":1.75}"#)
                 .unwrap();
         assert_eq!(p.text_scale, 1.75);
+    }
+
+    #[test]
+    fn waypoint_script_carries_the_clicked_coords() {
+        let s = waypoint_script(-1234.56, 789.04, false);
+        assert!(s.contains("local ENABLED = true"), "{s}");
+        assert!(s.contains("local CLEAR_WAYPOINT = false"), "{s}");
+        assert!(s.contains("local WAYPOINT_X = -1234.6"), "{s}");
+        assert!(s.contains("local WAYPOINT_Y = 789.0"), "{s}");
+        assert!(s.contains("HUD::_SET_NEW_WAYPOINT_AT_COORD"), "{s}");
+        assert!(s.contains("\"f32,f32,f32,i32->\""), "{s}");
+        let clear = waypoint_script(0.0, 0.0, true);
+        assert!(clear.contains("local CLEAR_WAYPOINT = true"), "{clear}");
+        assert!(clear.contains("MAP::_CLEAR_ACTIVE_WAYPOINTS"), "{clear}");
+    }
+
+    #[test]
+    fn waypoint_request_writes_and_rewrites_the_bridge_file() {
+        let dir = std::env::temp_dir().join(format!("gtavimap-wp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gtavimap_waypoint.luau");
+        write_waypoint_request(&path, 100.0, -200.0, false).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("local WAYPOINT_X = 100.0"), "{first}");
+        write_waypoint_request(&path, 300.0, -400.0, false).unwrap();
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert!(second.contains("local WAYPOINT_X = 300.0"), "{second}");
+        assert!(second.contains("local WAYPOINT_Y = -400.0"), "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

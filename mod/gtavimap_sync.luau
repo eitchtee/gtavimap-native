@@ -4,7 +4,9 @@
 -- under-the-bridge flights and gang operations, and which unique weapons the player owns
 -- (inventory queries, as LootGoblinTracker does), and stores the ids that are done in
 -- scripts/.data/gtavimap_sync.json ("done_json"). GTAVIMap maps each id to its pin.
--- It also stores the camera yaw ("cam_yaw", degrees) so GTAVIMap's auto-open aims where you look.
+-- It also stores the camera yaw ("cam_yaw", degrees) so GTAVIMap's auto-open aims where you look,
+-- and the active in-game waypoint ("waypoint", "x,y" or "none") so GTAVIMap's pin follows
+-- destinations set inside the game.
 --
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\).
 --
@@ -212,6 +214,39 @@ local function write_cam_yaw(dt: number)
     end
 end
 
+local WP_POLL_INTERVAL = 0.25 -- s
+local wp_clock = 0
+local last_waypoint: string? = nil
+
+-- Report the game's active destination ("x,y" or "none") when it changes, so
+-- GTAVIMap's pin follows destinations set inside the game too. Starting from
+-- nil forces one report per load, right after GTAVIMap attaches.
+local function write_waypoint(dt: number)
+    wp_clock += dt
+    if wp_clock < WP_POLL_INTERVAL then
+        return
+    end
+    wp_clock = 0
+    local ok_active, active = pcall(vise.native.call, "MAP::IS_WAYPOINT_ACTIVE", "->b")
+    if not ok_active then
+        return
+    end
+    local value: string
+    if active == true then
+        local ok, x, y = pcall(vise.native.call, "MAP::_GET_WAYPOINT_COORDS", "->v3")
+        if not ok or type(x) ~= "number" or type(y) ~= "number" or x ~= x or y ~= y then
+            return
+        end
+        value = string.format("%.1f,%.1f", x, y)
+    else
+        value = "none"
+    end
+    if value ~= last_waypoint then
+        last_waypoint = value
+        vise.storage.set("waypoint", value)
+    end
+end
+
 vise.on_tick(function(dt)
     if not vise.native.available() then
         return
@@ -222,6 +257,7 @@ vise.on_tick(function(dt)
         return
     end
     write_cam_yaw(dt)
+    write_waypoint(dt)
     if cursor == 1 then
         refresh_inventories(ped)
     end
