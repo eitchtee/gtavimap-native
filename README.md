@@ -6,6 +6,8 @@ Small native Windows companion map (~1 MB single `.exe`, written in Rust with Wi
 https://fluxer.com/channels/1578808364215840768/1580864011774197761
 ![GTAVIMap Native live tracking preview](assets/preview.png?v=2)
 
+![Waypoint pin matching between GTAVIMap (left) and the in-game map (right)](assets/waypoint-sync.jpg?v=1)
+
 ## Features
 
 - Pure CPU Win32/GDI rendering (no Chromium, WebView2, OpenGL, DX12, or Vulkan).
