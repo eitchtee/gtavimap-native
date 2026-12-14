@@ -2039,6 +2039,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                // The game's own destination wins over the pin we last sent:
+                // adopt whatever the mod reports (within a metre of rounding),
+                // including a cleared destination set inside the game.
+                if let Some(reported) = state.live.mod_waypoint {
+                    let matches = match (state.waypoint, reported) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+                        }
+                        _ => false,
+                    };
+                    if !matches {
+                        state.waypoint = reported;
+                        state.save_progress();
+                        dirty = true;
+                    }
+                }
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {

@@ -80,6 +80,10 @@ pub struct LiveTracker {
     attached_at: Option<SystemTime>,
     /// Unit camera forward (East, North) from the mod's `cam_yaw`, written this game session.
     pub cam_fwd: Option<(f64, f64)>,
+    /// Waypoint the mod last reported: outer `None` = no report yet (old mod
+    /// or mod absent), `Some(None)` = game has no destination,
+    /// `Some(Some((x, y)))` = active destination in game-world metres.
+    pub mod_waypoint: Option<Option<(f64, f64)>>,
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
@@ -149,6 +153,7 @@ impl LiveTracker {
             mod_file_mtime: None,
             attached_at: None,
             cam_fwd: None,
+            mod_waypoint: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
             access_denied: false,
@@ -294,6 +299,14 @@ impl LiveTracker {
                     if cam_fwd != self.cam_fwd {
                         self.cam_fwd = cam_fwd;
                         changed = true;
+                    }
+                    if fresh {
+                        if let Some(wp) = parse_mod_waypoint(&bytes) {
+                            if self.mod_waypoint != Some(wp) {
+                                self.mod_waypoint = Some(wp);
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -519,6 +532,25 @@ fn parse_mod_storage(bytes: &[u8]) -> Option<HashSet<u32>> {
 fn parse_mod_cam_yaw(bytes: &[u8]) -> Option<f64> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     v.get("cam_yaw")?.as_str()?.parse::<f64>().ok().filter(|y| y.is_finite())
+}
+
+/// Parse the mod's `"waypoint"` report: `"x,y"` for an active destination or
+/// `"none"` when the game has none. `None` (outer) means the key is absent,
+/// so older sync mods simply never report and the saved pin stands.
+fn parse_mod_waypoint(bytes: &[u8]) -> Option<Option<(f64, f64)>> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let raw = v.get("waypoint")?.as_str()?;
+    if raw.is_empty() || raw == "none" {
+        return Some(None);
+    }
+    let (x, y) = raw.split_once(',')?;
+    let x: f64 = x.trim().parse().ok()?;
+    let y: f64 = y.trim().parse().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some(Some((x, y)))
+    } else {
+        None
+    }
 }
 
 /// RAGE yaw: 0 faces North (+y), positive turns counter-clockwise (towards West, -x).
@@ -980,6 +1012,17 @@ mod tests {
         let (x, y) = yaw_to_fwd(parse_mod_cam_yaw(file).unwrap());
         assert!((x + 1.0).abs() < 1e-9 && y.abs() < 1e-9, "90 deg faces West: ({x}, {y})");
         assert!(parse_mod_cam_yaw(br#"{"done_json":"[]"}"#).is_none());
+    }
+
+    #[test]
+    fn parse_mod_waypoint_reports_active_cleared_and_absent() {
+        assert_eq!(parse_mod_waypoint(br#"{"done_json":"[]"}"#), None);
+        assert_eq!(parse_mod_waypoint(br#"{"waypoint":"none"}"#), Some(None));
+        assert_eq!(
+            parse_mod_waypoint(br#"{"waypoint":"-525.3,1016.6"}"#),
+            Some(Some((-525.3, 1016.6)))
+        );
+        assert_eq!(parse_mod_waypoint(br#"{"waypoint":"garbage"}"#), None);
     }
 
     #[test]
