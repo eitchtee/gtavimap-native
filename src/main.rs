@@ -36,7 +36,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -187,6 +188,7 @@ struct AppState {
     search_hwnd: HWND,
     slider_hwnd: HWND,
     text_scale: f32,
+    waypoint: Option<(f64, f64)>,
     font_regular: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
@@ -547,8 +549,10 @@ impl AppState {
     /// itself stays read-only; without the mod nothing happens in game.
     fn set_waypoint(&mut self, gx: f64, gy: f64) {
         match self.live.waypoint_script_path() {
-            Some(path) => match write_waypoint_request(&path, gx, gy) {
+            Some(path) => match write_waypoint_request(&path, gx, gy, false) {
                 Ok(()) => {
+                    self.waypoint = Some((gx, gy));
+                    self.save_progress();
                     self.loading_msg =
                         format!("Waypoint requested at ({:.0}, {:.0}) via VISE mod", gx, gy)
                 }
@@ -559,6 +563,26 @@ impl AppState {
                     "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
             }
         }
+        self.invalidate();
+    }
+
+    /// Delete key: drop the app pin and ask the mod to clear the in-game one.
+    fn clear_waypoint(&mut self) {
+        if self.waypoint.is_none() {
+            return;
+        }
+        self.waypoint = None;
+        match self.live.waypoint_script_path() {
+            Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
+                Ok(()) => self.loading_msg = "Waypoint cleared".into(),
+                Err(e) => self.loading_msg = format!("Waypoint clear failed: {e}"),
+            },
+            None => {
+                self.loading_msg =
+                    "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
+            }
+        }
+        self.save_progress();
         self.invalidate();
     }
 
@@ -642,6 +666,7 @@ impl AppState {
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
             text_scale: self.text_scale,
+            waypoint: self.waypoint,
         };
         let _ = p.save(&self.progress_path);
     }
@@ -1249,6 +1274,10 @@ impl AppState {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
             self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
+            if let Some((gx, gy)) = self.waypoint {
+                self.canvas
+                    .draw_waypoint(&self.cam, gx, gy, self.scaled(9).max(6));
+            }
             if let Some(ref p) = self.live.player {
                 let mut shown = p.clone();
                 (shown.fwd_x, shown.fwd_y) = self.aim_dir(p);
@@ -1801,7 +1830,7 @@ impl AppState {
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         let right_msg = format!(
-            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | Dbl-click: Waypoint | N: Nearest | Tab: Panel",
+            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | Dbl-click: Waypoint | Del: Clear WP | N: Nearest | Tab: Panel",
             self.cam.zoom
         );
         draw_text_line(hdc, &right_msg, self.win_w / 2 + 126, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
@@ -1879,17 +1908,19 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
 /// The waypoint bridge script with the clicked coordinates baked in. VISE
 /// hot-reloads it on change and the fresh copy places the waypoint once.
 /// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
-fn waypoint_script(gx: f64, gy: f64) -> String {
+fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
     format!(
         r##"--!strict
 -- GTAVIMap waypoint bridge for VISE v0.4.x (GTA VI 1.0.2.1).
--- GTAVIMap rewrites this file when you double-click its map, with the clicked
--- coordinates baked in below. VISE hot-reloads it, and the fresh copy places
--- the waypoint on its first tick. The shipped copy is disabled.
+-- GTAVIMap rewrites this file when you double-click its map (or press Delete
+-- to clear), with the requested coordinates baked in below. VISE hot-reloads
+-- it, and the fresh copy acts once on its first tick. The shipped copy is
+-- disabled.
 --
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\,
 -- LarpCity: bin\scripts\), next to gtavimap_sync.luau.
 local ENABLED = true
+local CLEAR_WAYPOINT = {clear}
 local WAYPOINT_X = {gx:.1}
 local WAYPOINT_Y = {gy:.1}
 
@@ -1897,6 +1928,12 @@ if ENABLED then
     local done = false
     vise.on_tick(function()
         if done or not vise.native.available() then
+            return
+        end
+        if CLEAR_WAYPOINT then
+            local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
+            done = true
+            vise.log("gtavimap_waypoint: cleared ok=" .. tostring(ok))
             return
         end
         local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
@@ -1924,9 +1961,9 @@ end
 
 /// Atomically replace the bridge script (temp file plus rename in the same
 /// folder, so the VISE watcher sees one clean change).
-fn write_waypoint_request(path: &Path, gx: f64, gy: f64) -> std::io::Result<()> {
+fn write_waypoint_request(path: &Path, gx: f64, gy: f64, clear: bool) -> std::io::Result<()> {
     let tmp = path.with_file_name("gtavimap_waypoint.luau.tmp");
-    std::fs::write(&tmp, waypoint_script(gx, gy))?;
+    std::fs::write(&tmp, waypoint_script(gx, gy, clear))?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -2231,6 +2268,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.selected_marker = None;
                     state.invalidate();
                 }
+                x if x == VK_DELETE => {
+                    state.clear_waypoint();
+                }
                 x if x == VK_RETURN => {
                     // Jump to first matched marker if searching
                     if let Some(ListRow::Marker(mi)) = state.list_rows.iter().find(|r| matches!(r, ListRow::Marker(_))) {
@@ -2454,6 +2494,7 @@ fn main() {
         search_hwnd,
         slider_hwnd,
         text_scale,
+        waypoint: progress.waypoint,
         font_regular,
         font_bold,
         font_small,
@@ -2593,6 +2634,7 @@ mod font_scale_tests {
         let p: UserProgress =
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null}"#).unwrap();
         assert_eq!(p.text_scale, 1.0);
+        assert_eq!(p.waypoint, None);
         let p: UserProgress =
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null,"text_scale":1.75}"#)
                 .unwrap();
@@ -2601,12 +2643,16 @@ mod font_scale_tests {
 
     #[test]
     fn waypoint_script_carries_the_clicked_coords() {
-        let s = waypoint_script(-1234.56, 789.04);
+        let s = waypoint_script(-1234.56, 789.04, false);
         assert!(s.contains("local ENABLED = true"), "{s}");
+        assert!(s.contains("local CLEAR_WAYPOINT = false"), "{s}");
         assert!(s.contains("local WAYPOINT_X = -1234.6"), "{s}");
         assert!(s.contains("local WAYPOINT_Y = 789.0"), "{s}");
         assert!(s.contains("HUD::_SET_NEW_WAYPOINT_AT_COORD"), "{s}");
         assert!(s.contains("\"f32,f32,f32,i32->\""), "{s}");
+        let clear = waypoint_script(0.0, 0.0, true);
+        assert!(clear.contains("local CLEAR_WAYPOINT = true"), "{clear}");
+        assert!(clear.contains("MAP::_CLEAR_ACTIVE_WAYPOINTS"), "{clear}");
     }
 
     #[test]
@@ -2614,10 +2660,10 @@ mod font_scale_tests {
         let dir = std::env::temp_dir().join(format!("gtavimap-wp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gtavimap_waypoint.luau");
-        write_waypoint_request(&path, 100.0, -200.0).unwrap();
+        write_waypoint_request(&path, 100.0, -200.0, false).unwrap();
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.contains("local WAYPOINT_X = 100.0"), "{first}");
-        write_waypoint_request(&path, 300.0, -400.0).unwrap();
+        write_waypoint_request(&path, 300.0, -400.0, false).unwrap();
         let second = std::fs::read_to_string(&path).unwrap();
         assert!(second.contains("local WAYPOINT_X = 300.0"), "{second}");
         assert!(second.contains("local WAYPOINT_Y = -400.0"), "{second}");

@@ -1,7 +1,7 @@
 //! Pure CPU pixel buffer renderer for map tiles + markers, plus GDI helpers.
 //! Zero OpenGL/DX12/Vulkan/WebView2 -> 0 MB Dedicated GPU VRAM.
 
-use crate::coords::{local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
+use crate::coords::{game_to_uv, local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
 use crate::coords::PlayerTrail;
 use crate::data::{is_permanent_category, CustomPin, MapData};
 use crate::icons::{self, icon_row};
@@ -512,6 +512,45 @@ impl PixelCanvas {
         }
     }
 
+    /// Draw the destination pin for a waypoint sent to the game: teal head
+    /// with a white center and a stem pointing at the exact spot.
+    pub fn draw_waypoint(&mut self, cam: &Camera, gx: f64, gy: f64, pin_r: i32) {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        let (u, v) = game_to_uv(gx, gy);
+        let (sx, sy) = cam.uv_to_viewport(u, v, w, h);
+        if sx < -32.0 || sy < -32.0 || sx > w + 32.0 || sy > h + 32.0 {
+            return;
+        }
+        let cx = sx.round() as i32;
+        let cy = sy.round() as i32;
+        let r = pin_r.max(4);
+        let stem_tip_y = cy + (r as f64 * 1.8).round() as i32;
+        self.fill_triangle(
+            (cx as f64 - r as f64 * 0.45, cy as f64 + r as f64 * 0.5),
+            (cx as f64 + r as f64 * 0.45, cy as f64 + r as f64 * 0.5),
+            (cx as f64, stem_tip_y as f64),
+            0x002E_E6C8,
+        );
+        let outer = r + 2;
+        let outer2 = outer * outer;
+        let r2 = r * r;
+        let inner = (r / 3).max(1);
+        let inner2 = inner * inner;
+        for dy in -outer..=outer {
+            for dx in -outer..=outer {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= inner2 {
+                    self.set_px(cx + dx, cy + dy, 0x00FF_FFFF);
+                } else if d2 <= r2 {
+                    self.set_px(cx + dx, cy + dy, 0x002E_E6C8);
+                } else if d2 <= outer2 {
+                    self.set_px(cx + dx, cy + dy, 0x000B_101A);
+                }
+            }
+        }
+    }
+
     fn fill_triangle(&mut self, a: (f64, f64), b: (f64, f64), c: (f64, f64), color: u32) {
         let min_x = a.0.min(b.0).min(c.0).floor() as i32;
         let max_x = a.0.max(b.0).max(c.0).ceil() as i32;
@@ -678,6 +717,17 @@ mod tests {
         };
         c.draw_player(&cam, &p);
         assert_eq!(c.pixels[32 * 64 + 32], 0x000E_A5E9);
+    }
+
+    #[test]
+    fn draw_waypoint_renders_teal_pin_at_game_coords() {
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let (gx, gy) = crate::coords::uv_to_game(0.5, 0.5);
+        c.draw_waypoint(&cam, gx, gy, 9);
+        assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white center
+        assert_eq!(c.pixels[38 * 64 + 32], 0x002E_E6C8); // teal head below center
     }
 
     #[test]

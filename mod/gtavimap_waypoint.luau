@@ -1,12 +1,14 @@
 --!strict
 -- GTAVIMap waypoint bridge for VISE v0.4.x (GTA VI 1.0.2.1).
--- GTAVIMap rewrites this file when you double-click its map, with the clicked
--- coordinates baked in below. VISE hot-reloads it, and the fresh copy places
--- the waypoint on its first tick. The shipped copy is disabled.
+-- GTAVIMap rewrites this file when you double-click its map (or press Delete
+-- to clear), with the requested coordinates baked in below. VISE hot-reloads
+-- it, and the fresh copy acts once on its first tick. The shipped copy is
+-- disabled.
 --
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\,
 -- LarpCity: bin\scripts\), next to gtavimap_sync.luau.
 local ENABLED = false
+local CLEAR_WAYPOINT = false
 local WAYPOINT_X = 0.0
 local WAYPOINT_Y = 0.0
 
@@ -14,6 +16,12 @@ if ENABLED then
     local done = false
     vise.on_tick(function()
         if done or not vise.native.available() then
+            return
+        end
+        if CLEAR_WAYPOINT then
+            local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
+            done = true
+            vise.log("gtavimap_waypoint: cleared ok=" .. tostring(ok))
             return
         end
         local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")

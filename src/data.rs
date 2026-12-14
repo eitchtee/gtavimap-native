@@ -125,6 +125,9 @@ pub struct UserProgress {
     /// UI text scale from the font size slider; missing in older files.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
+    /// Last waypoint sent to the game (game-world x, y), shown as a pin.
+    #[serde(default)]
+    pub waypoint: Option<(f64, f64)>,
 }
 
 fn default_text_scale() -> f32 {
@@ -146,6 +149,7 @@ impl Default for UserProgress {
             auto_open: false,
             aim_with_player: false,
             text_scale: 1.0,
+            waypoint: None,
         }
     }
 }
