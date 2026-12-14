@@ -2,8 +2,8 @@
 
 # GTAVIMap Native
 
-Small native Windows companion map (~1 MB single `.exe`, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache) so you can `Alt+Tab` to it on 8 GB GPUs without triggering VRAM spillover.
-
+Small native Windows companion map (~1 MB single `.exe`, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache) so you can `Alt+Tab` to it on 8 GB GPUs without triggering VRAM spillover.
+https://fluxer.com/channels/1578808364215840768/1580864011774197761
 ![GTAVIMap Native live tracking preview](assets/preview.png?v=2)
 
 ## Features
