@@ -45,10 +45,81 @@ const WM_SAVE_SYNC: u32 = WM_APP + 3;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
+const IDC_FONT_SLIDER: isize = 102;
 const SIDEBAR_WIDTH: i32 = 336;
-const STATUS_HEIGHT: i32 = 26;
-const LIST_TOP: i32 = 176;
-const ROW_HEIGHT: i32 = 26;
+const BASE_STATUS_HEIGHT: i32 = 26;
+const TEXT_SCALE_MIN: f32 = 0.75;
+const TEXT_SCALE_MAX: f32 = 2.5;
+// Trackbar messages (commctrl.h; windows-sys does not export them here).
+const TBM_GETPOS: u32 = 0x0400;
+const TBM_SETPOS: u32 = 0x0405;
+const TBM_SETRANGE: u32 = 0x0406;
+const TBM_SETPAGESIZE: u32 = 0x0415;
+
+/// Clamp a persisted text scale into the slider range; anything unusable
+/// (missing key, zero, negative, NaN, a hand-edited file) reads as 100%.
+fn sanitize_text_scale(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Sidebar top-section geometry at a given text scale. At scale 1.0 this is
+/// the original layout plus one slider row between the buttons and the
+/// progress bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopLayout {
+    title_y: i32,
+    title_h: i32,
+    edit_y: i32,
+    edit_h: i32,
+    btn1_y: i32,
+    btn2_y: i32,
+    btn_h: i32,
+    slider_y: i32,
+    slider_h: i32,
+    progress_y: i32,
+    progress_h: i32,
+    live_y: i32,
+    live_h: i32,
+    list_top: i32,
+}
+
+fn compute_top_layout(scale: f32) -> TopLayout {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let title_y = s(6);
+    let title_h = s(20);
+    let edit_y = title_y + title_h + s(4);
+    let edit_h = s(24);
+    let btn1_y = edit_y + edit_h + s(8);
+    let btn_h = s(24);
+    let btn2_y = btn1_y + btn_h + s(6);
+    let slider_y = btn2_y + btn_h + s(6);
+    let slider_h = s(24);
+    let progress_y = slider_y + slider_h + s(8);
+    let progress_h = s(20);
+    let live_y = progress_y + progress_h + s(4);
+    let live_h = s(22);
+    let list_top = live_y + live_h + s(6);
+    TopLayout {
+        title_y,
+        title_h,
+        edit_y,
+        edit_h,
+        btn1_y,
+        btn2_y,
+        btn_h,
+        slider_y,
+        slider_h,
+        progress_y,
+        progress_h,
+        live_y,
+        live_h,
+        list_top,
+    }
+}
 
 // Dark UI palette (0x00RRGGBB)
 const COL_BG: u32 = 0x131720;
@@ -113,6 +184,8 @@ enum ListRow {
 struct AppState {
     hwnd: HWND,
     search_hwnd: HWND,
+    slider_hwnd: HWND,
+    text_scale: f32,
     font_regular: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
@@ -183,16 +256,76 @@ struct AppState {
 impl AppState {
     fn sidebar_w(&self) -> i32 {
         if self.sidebar_open {
-            SIDEBAR_WIDTH.min((self.win_w - 200).max(0))
+            // Grow with the text scale so labels keep room, but always leave
+            // at least 200 px of map (the original small-window clamp).
+            let scaled_w = (SIDEBAR_WIDTH as f32 * self.text_scale).round() as i32;
+            scaled_w.min((self.win_w - 200).max(0))
         } else {
             0
         }
     }
 
+    fn scaled(&self, v: i32) -> i32 {
+        (v as f32 * self.text_scale).round() as i32
+    }
+
+    fn row_height(&self) -> i32 {
+        self.scaled(26).max(16)
+    }
+
+    fn status_height(&self) -> i32 {
+        self.scaled(BASE_STATUS_HEIGHT)
+    }
+
+    fn top_layout(&self) -> TopLayout {
+        compute_top_layout(self.text_scale)
+    }
+
+    fn list_top(&self) -> i32 {
+        self.top_layout().list_top
+    }
+
+    /// Where the font-size slider sits (label drawn to its left by the paint).
+    fn slider_rect(&self) -> (i32, i32, i32, i32) {
+        let t = self.top_layout();
+        let label_w = (64.0 * self.text_scale).round() as i32;
+        let x = 14 + label_w;
+        (x, t.slider_y, (self.sidebar_w() - x - 8).max(40), t.slider_h)
+    }
+
+    /// Recreate the UI fonts at a new scale and repaint everything through it.
+    unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
+        let scale = sanitize_text_scale(scale);
+        if (scale - self.text_scale).abs() < 0.001 {
+            return;
+        }
+        self.text_scale = scale;
+        let regular = make_font((15.0 * scale).round().max(6.0) as i32, false);
+        let bold = make_font((15.0 * scale).round().max(6.0) as i32, true);
+        let small = make_font((13.0 * scale).round().max(6.0) as i32, false);
+        let (old_regular, old_bold, old_small) =
+            (self.font_regular, self.font_bold, self.font_small);
+        self.font_regular = regular;
+        self.font_bold = bold;
+        self.font_small = small;
+        DeleteObject(old_regular);
+        DeleteObject(old_bold);
+        DeleteObject(old_small);
+        SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
+        self.layout_controls();
+        if self.list_scroll > self.max_list_scroll() {
+            self.list_scroll = self.max_list_scroll();
+        }
+        if save {
+            self.save_progress();
+        }
+        self.invalidate();
+    }
+
     fn map_rect(&self) -> (i32, i32, i32, i32) {
         let sx = self.sidebar_w();
         let mw = (self.win_w - sx).max(1);
-        let mh = (self.win_h - STATUS_HEIGHT).max(1);
+        let mh = (self.win_h - self.status_height()).max(1);
         (sx, 0, mw, mh)
     }
 
@@ -200,84 +333,126 @@ impl AppState {
         let pad = 10;
         let gap = 6;
         let bw = (self.sidebar_w() - pad * 2 - gap * 2) / 3;
+        let t = self.top_layout();
         [
-            BtnRect { id: BTN_COLLECTIBLES, x: pad, y: 62, w: bw, h: 24, label: "Collectibles" },
-            BtnRect { id: BTN_ALL, x: pad + bw + gap, y: 62, w: bw, h: 24, label: "All" },
-            BtnRect { id: BTN_NONE, x: pad + (bw + gap) * 2, y: 62, w: bw, h: 24, label: "None" },
-            BtnRect { id: BTN_HIDE_FOUND, x: pad, y: 92, w: bw, h: 24, label: if self.hide_collected { "Show Found" } else { "Hide Found" } },
-            BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: 92, w: bw, h: 24, label: if self.night_mode { "Day Map" } else { "Night Map" } },
-            BtnRect { id: BTN_REFRESH, x: pad + (bw + gap) * 2, y: 92, w: bw, h: 24, label: "Refresh" },
+            BtnRect { id: BTN_COLLECTIBLES, x: pad, y: t.btn1_y, w: bw, h: t.btn_h, label: "Collectibles" },
+            BtnRect { id: BTN_ALL, x: pad + bw + gap, y: t.btn1_y, w: bw, h: t.btn_h, label: "All" },
+            BtnRect { id: BTN_NONE, x: pad + (bw + gap) * 2, y: t.btn1_y, w: bw, h: t.btn_h, label: "None" },
+            BtnRect { id: BTN_HIDE_FOUND, x: pad, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.hide_collected { "Show Found" } else { "Hide Found" } },
+            BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.night_mode { "Day Map" } else { "Night Map" } },
+            BtnRect { id: BTN_REFRESH, x: pad + (bw + gap) * 2, y: t.btn2_y, w: bw, h: t.btn_h, label: "Refresh" },
         ]
     }
 
     fn toggle_btn_rect(&self) -> BtnRect {
         let (mx, _, _, _) = self.map_rect();
+        let d = self.scaled(28).max(16);
         BtnRect {
             id: BTN_TOGGLE_SIDEBAR,
-            x: mx + 8,
-            y: 8,
-            w: 28,
-            h: 28,
+            x: mx + self.scaled(8),
+            y: self.scaled(8),
+            w: d,
+            h: d,
             label: if self.sidebar_open { "<" } else { ">" },
         }
     }
 
     fn follow_btn_rect(&self) -> BtnRect {
-        let (mx, _, _, _) = self.map_rect();
+        let tb = self.toggle_btn_rect();
         BtnRect {
             id: BTN_FOLLOW,
-            x: mx + 42,
-            y: 8,
-            w: 84,
-            h: 28,
+            x: tb.x + tb.w + self.scaled(6),
+            y: self.scaled(8),
+            w: self.scaled(84),
+            h: self.scaled(28),
             label: if self.follow_player { "Following" } else { "Follow (G)" },
         }
     }
 
     fn trail_btn_rect(&self) -> BtnRect {
         let fb = self.follow_btn_rect();
+        let (mx, _, _, _) = self.map_rect();
+        let w = self.scaled(92);
+        let (x, y) = {
+            let cand_x = fb.x + fb.w + self.scaled(8);
+            if cand_x + w > self.win_w - self.scaled(8) {
+                (mx + self.scaled(8), fb.y + fb.h + self.scaled(8))
+            } else {
+                (cand_x, fb.y)
+            }
+        };
         BtnRect {
             id: BTN_TRAIL,
-            x: fb.x + fb.w + 8,
-            y: 8,
-            w: 92,
-            h: 28,
+            x,
+            y,
+            w,
+            h: self.scaled(28),
             label: if self.show_trail { "Trail (T)" } else { "Trail off" },
         }
     }
 
     fn nearest_btn_rect(&self) -> BtnRect {
         let tb = self.trail_btn_rect();
+        let (mx, _, _, _) = self.map_rect();
+        let w = self.scaled(104);
+        let (x, y) = {
+            let cand_x = tb.x + tb.w + self.scaled(8);
+            if cand_x + w > self.win_w - self.scaled(8) {
+                (mx + self.scaled(8), tb.y + tb.h + self.scaled(8))
+            } else {
+                (cand_x, tb.y)
+            }
+        };
         BtnRect {
             id: BTN_NEAREST,
-            x: tb.x + tb.w + 8,
-            y: 8,
-            w: 104,
-            h: 28,
+            x,
+            y,
+            w,
+            h: self.scaled(28),
             label: "Nearest (N)",
         }
     }
 
     fn auto_open_btn_rect(&self) -> BtnRect {
         let nb = self.nearest_btn_rect();
+        let (mx, _, _, _) = self.map_rect();
+        let w = self.scaled(116);
+        let (x, y) = {
+            let cand_x = nb.x + nb.w + self.scaled(8);
+            if cand_x + w > self.win_w - self.scaled(8) {
+                (mx + self.scaled(8), nb.y + nb.h + self.scaled(8))
+            } else {
+                (cand_x, nb.y)
+            }
+        };
         BtnRect {
             id: BTN_AUTO_OPEN,
-            x: nb.x + nb.w + 8,
-            y: 8,
-            w: 116,
-            h: 28,
+            x,
+            y,
+            w,
+            h: self.scaled(28),
             label: "Auto-open (A)",
         }
     }
 
     fn aim_mode_btn_rect(&self) -> BtnRect {
         let ab = self.auto_open_btn_rect();
+        let (mx, _, _, _) = self.map_rect();
+        let w = self.scaled(84);
+        let (x, y) = {
+            let cand_x = ab.x + ab.w + self.scaled(4);
+            if cand_x + w > self.win_w - self.scaled(8) {
+                (mx + self.scaled(8), ab.y + ab.h + self.scaled(8))
+            } else {
+                (cand_x, ab.y)
+            }
+        };
         BtnRect {
             id: BTN_AIM_MODE,
-            x: ab.x + ab.w + 4,
-            y: 8,
-            w: 84,
-            h: 28,
+            x,
+            y,
+            w,
+            h: self.scaled(28),
             label: if self.aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
         }
     }
@@ -445,6 +620,7 @@ impl AppState {
             custom_pins: self.custom_pins.clone(),
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
+            text_scale: self.text_scale,
         };
         let _ = p.save(&self.progress_path);
     }
@@ -513,8 +689,8 @@ impl AppState {
     }
 
     fn max_list_scroll(&self) -> i32 {
-        let visible_h = (self.win_h - STATUS_HEIGHT - LIST_TOP).max(1);
-        let content_h = self.list_rows.len() as i32 * ROW_HEIGHT;
+        let visible_h = (self.win_h - self.status_height() - self.list_top()).max(1);
+        let content_h = self.list_rows.len() as i32 * self.row_height();
         (content_h - visible_h).max(0)
     }
 
@@ -781,8 +957,8 @@ impl AppState {
             let prev_marker = self.hovered_marker;
             let prev_row = self.hovered_row;
             self.hovered_marker = None;
-            if y >= LIST_TOP && y < self.win_h - STATUS_HEIGHT {
-                let idx = ((y - LIST_TOP + self.list_scroll) / ROW_HEIGHT) as usize;
+            if y >= self.list_top() && y < self.win_h - self.status_height() {
+                let idx = ((y - self.list_top() + self.list_scroll) / self.row_height()) as usize;
                 self.hovered_row = if idx < self.list_rows.len() {
                     Some(idx)
                 } else {
@@ -876,13 +1052,23 @@ impl AppState {
     }
 
     fn layout_controls(&self) {
-        if !self.search_hwnd.is_null() {
-            unsafe {
+        let t = self.top_layout();
+        unsafe {
+            if !self.search_hwnd.is_null() {
                 if self.sidebar_open {
                     ShowWindow(self.search_hwnd, SW_SHOW);
-                    MoveWindow(self.search_hwnd, 10, 30, self.sidebar_w() - 20, 24, 1);
+                    MoveWindow(self.search_hwnd, 10, t.edit_y, self.sidebar_w() - 20, t.edit_h, 1);
                 } else {
                     ShowWindow(self.search_hwnd, SW_HIDE);
+                }
+            }
+            if !self.slider_hwnd.is_null() {
+                if self.sidebar_open {
+                    ShowWindow(self.slider_hwnd, SW_SHOW);
+                    let (sx, sy, sw2, sh2) = self.slider_rect();
+                    MoveWindow(self.slider_hwnd, sx, sy, sw2, sh2, 1);
+                } else {
+                    ShowWindow(self.slider_hwnd, SW_HIDE);
                 }
             }
         }
@@ -970,8 +1156,8 @@ impl AppState {
                     }
                 }
             }
-            if y >= LIST_TOP && y < self.win_h - STATUS_HEIGHT {
-                let idx = ((y - LIST_TOP + self.list_scroll) / ROW_HEIGHT) as usize;
+            if y >= self.list_top() && y < self.win_h - self.status_height() {
+                let idx = ((y - self.list_top() + self.list_scroll) / self.row_height()) as usize;
                 if let Some(row) = self.list_rows.get(idx) {
                     match *row {
                         ListRow::Category(ci) => {
@@ -1159,14 +1345,15 @@ impl AppState {
 
     unsafe fn draw_sidebar(&self, hdc: HDC) {
         let sw = self.sidebar_w();
-        let sh = (self.win_h - STATUS_HEIGHT).max(1);
+        let sh = (self.win_h - self.status_height()).max(1);
+        let t = self.top_layout();
         fill_rect_rgb(hdc, 0, 0, sw, sh, COL_PANEL);
         fill_rect_rgb(hdc, sw - 1, 0, sw, sh, COL_BORDER);
 
         // Title
         SelectObject(hdc, self.font_bold);
         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-        draw_text_line(hdc, "GTA VI Collectible Tracker", 10, 6, sw - 10, 26, DT_LEFT);
+        draw_text_line(hdc, "GTA VI Collectible Tracker", 10, t.title_y, sw - 10, t.title_y + t.title_h, DT_LEFT);
 
         // Action buttons
         for b in self.sidebar_buttons() {
@@ -1175,14 +1362,28 @@ impl AppState {
             draw_button(hdc, b, active, self.font_small);
         }
 
+        // Font-size slider label (the trackbar child window sits to its right)
+        SelectObject(hdc, self.font_small);
+        SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
+        let (slider_x, _, _, _) = self.slider_rect();
+        draw_text_line(
+            hdc,
+            &format!("Text {:.0}%", self.text_scale * 100.0),
+            10,
+            t.slider_y,
+            slider_x - 4,
+            t.slider_y + t.slider_h,
+            DT_LEFT,
+        );
+
         // Collectible progress bar
         let (found, total) = self.collectible_counts();
         let pct = if total > 0 { (found * 100) / total } else { 0 };
-        fill_rect_rgb(hdc, 10, 124, sw - 10, 144, COL_BG);
+        fill_rect_rgb(hdc, 10, t.progress_y, sw - 10, t.progress_y + t.progress_h, COL_BG);
         if total > 0 {
             let fill_w = (((sw - 20) as f64) * (found as f64 / total as f64)).round() as i32;
             if fill_w > 0 {
-                fill_rect_rgb(hdc, 10, 124, 10 + fill_w, 144, 0x1D6F42);
+                fill_rect_rgb(hdc, 10, t.progress_y, 10 + fill_w, t.progress_y + t.progress_h, 0x1D6F42);
             }
         }
         SelectObject(hdc, self.font_small);
@@ -1194,11 +1395,11 @@ impl AppState {
             ),
             _ => format!("Collectibles: {found} / {total} ({pct}%)"),
         };
-        draw_text_line(hdc, &prog_txt, 14, 124, sw - 14, 144, DT_CENTER);
+        draw_text_line(hdc, &prog_txt, 14, t.progress_y, sw - 14, t.progress_y + t.progress_h, DT_CENTER);
 
         // Live telemetry + current save strip
-        fill_rect_rgb(hdc, 10, 148, sw - 10, 170, COL_BG);
-        frame_rect_rgb(hdc, 10, 148, sw - 10, 170, COL_BORDER);
+        fill_rect_rgb(hdc, 10, t.live_y, sw - 10, t.live_y + t.live_h, COL_BG);
+        frame_rect_rgb(hdc, 10, t.live_y, sw - 10, t.live_y + t.live_h, COL_BORDER);
         let (dot_col, live_txt) = if let Some(ref p) = self.live.player {
             let save_part = self.live.save.as_ref().map(|s| {
                 let pct = if s.completion_pct > 0.0 {
@@ -1229,23 +1430,27 @@ impl AppState {
         } else {
             (COL_MUTED, "Live: waiting for vodka.exe / larp.exe".into())
         };
-        fill_rect_rgb(hdc, 16, 155, 24, 163, dot_col);
+        let dot_d = self.scaled(8).max(6);
+        let dot_y = t.live_y + (t.live_h - dot_d) / 2;
+        fill_rect_rgb(hdc, 16, dot_y, 16 + dot_d, dot_y + dot_d, dot_col);
         SelectObject(hdc, self.font_small);
         SetTextColor(hdc, rgb_to_colorref(if self.live.player.is_some() { COL_TEXT } else { COL_MUTED }));
-        draw_text_line(hdc, &live_txt, 30, 148, sw - 14, 170, DT_LEFT | DT_END_ELLIPSIS);
+        draw_text_line(hdc, &live_txt, 22 + dot_d, t.live_y, sw - 14, t.live_y + t.live_h, DT_LEFT | DT_END_ELLIPSIS);
 
         // Clip region for scrollable category/search list
-        let rgn = CreateRectRgn(0, LIST_TOP, sw - 1, sh);
+        let list_top = self.list_top();
+        let row_h = self.row_height();
+        let rgn = CreateRectRgn(0, list_top, sw - 1, sh);
         SelectClipRgn(hdc, rgn);
 
-        let first_row = (self.list_scroll / ROW_HEIGHT).max(0) as usize;
-        let visible_rows = ((sh - LIST_TOP) / ROW_HEIGHT + 2).max(1) as usize;
+        let first_row = (self.list_scroll / row_h).max(0) as usize;
+        let visible_rows = ((sh - list_top) / row_h + 2).max(1) as usize;
         let last_row = (first_row + visible_rows).min(self.list_rows.len());
 
         for idx in first_row..last_row {
-            let ry = LIST_TOP + idx as i32 * ROW_HEIGHT - self.list_scroll;
+            let ry = list_top + idx as i32 * row_h - self.list_scroll;
             if self.hovered_row == Some(idx) {
-                fill_rect_rgb(hdc, 2, ry, sw - 3, ry + ROW_HEIGHT, COL_ROW_HOVER);
+                fill_rect_rgb(hdc, 2, ry, sw - 3, ry + row_h, COL_ROW_HOVER);
             }
             match self.list_rows[idx] {
                 ListRow::Category(ci) => {
@@ -1261,60 +1466,63 @@ impl AppState {
 
                     // Checkbox
                     let bx = 10;
-                    let by = ry + 6;
-                    fill_rect_rgb(hdc, bx, by, bx + 14, by + 14, if enabled { COL_BTN_ACTIVE } else { COL_BG });
-                    frame_rect_rgb(hdc, bx, by, bx + 14, by + 14, COL_BORDER);
+                    let cb = self.scaled(14).max(10);
+                    let by = ry + (row_h - cb) / 2;
+                    fill_rect_rgb(hdc, bx, by, bx + cb, by + cb, if enabled { COL_BTN_ACTIVE } else { COL_BG });
+                    frame_rect_rgb(hdc, bx, by, bx + cb, by + cb, COL_BORDER);
                     if enabled {
                         SelectObject(hdc, self.font_small);
                         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-                        draw_text_line(hdc, "✓", bx, by - 1, bx + 14, by + 14, DT_CENTER);
+                        draw_text_line(hdc, "✓", bx, by, bx + cb, by + cb, DT_CENTER);
                     }
 
                     let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
-                    blit_icon(hdc, 27, ry + 5, icons::icon_row(&c.key), row_bg);
+                    let icon_x = bx + cb + self.scaled(3);
+                    blit_icon(hdc, icon_x, ry + (row_h - 16) / 2, icons::icon_row(&c.key), row_bg);
 
                     // Category name + optional $ / lock tag before count
                     let is_ch_locked = c.unlock_note.starts_with("Locked");
-                    let badge_space = if c.pays_money && is_ch_locked {
+                    let badge_space = self.scaled(if c.pays_money && is_ch_locked {
                         30
                     } else if c.pays_money || is_ch_locked {
                         16
                     } else {
                         0
-                    };
-                    let name_right = sw - 66 - badge_space;
+                    });
+                    let count_w = self.scaled(54).max(54);
+                    let name_right = sw - 10 - count_w - badge_space;
                     SelectObject(hdc, if c.collectible { self.font_bold } else { self.font_regular });
                     SetTextColor(hdc, rgb_to_colorref(if enabled { COL_TEXT } else { COL_MUTED }));
-                    draw_text_line(hdc, &c.name, 46, ry, name_right, ry + ROW_HEIGHT, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text_line(hdc, &c.name, icon_x + 16 + self.scaled(3), ry, name_right, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
 
                     let mut bx_tag = name_right + 2;
                     SelectObject(hdc, self.font_small);
                     if c.pays_money {
                         SetTextColor(hdc, rgb_to_colorref(COL_GREEN));
-                        draw_text_line(hdc, "$", bx_tag, ry, bx_tag + 12, ry + ROW_HEIGHT, DT_CENTER);
-                        bx_tag += 14;
+                        draw_text_line(hdc, "$", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
+                        bx_tag += self.scaled(14);
                     }
                     if is_ch_locked {
                         SetTextColor(hdc, rgb_to_colorref(COL_AMBER));
-                        draw_text_line(hdc, "!", bx_tag, ry, bx_tag + 12, ry + ROW_HEIGHT, DT_CENTER);
+                        draw_text_line(hdc, "!", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
                     }
 
                     // Count right-aligned
                     let cnt_col = if c_total > 0 && c_found == c_total { COL_GREEN } else { COL_MUTED };
                     SetTextColor(hdc, rgb_to_colorref(cnt_col));
                     let cnt = format!("{c_found}/{c_total}");
-                    draw_text_line(hdc, &cnt, sw - 64, ry, sw - 10, ry + ROW_HEIGHT, DT_RIGHT);
+                    draw_text_line(hdc, &cnt, sw - 10 - count_w, ry, sw - 10, ry + row_h, DT_RIGHT);
                 }
                 ListRow::Marker(mi) => {
                     let m = &self.data.markers[mi];
                     let cat = &self.data.categories[m.cat_idx];
                     let found = self.collected.contains(&m.key);
                     let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
-                    blit_icon(hdc, 9, ry + 5, icons::icon_row(&cat.key), row_bg);
+                    blit_icon(hdc, 9, ry + (row_h - 16) / 2, icons::icon_row(&cat.key), row_bg);
                     SelectObject(hdc, self.font_small);
                     SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
                     let label = format!("{} ({})", m.name, cat.name);
-                    draw_text_line(hdc, &label, 28, ry, sw - 10, ry + ROW_HEIGHT, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text_line(hdc, &label, 28, ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
                 }
             }
         }
@@ -1329,9 +1537,9 @@ impl AppState {
         let found = self.collected.contains(&m.key);
 
         let pad = 10;
-        let card_w = 370.min((mw - 16).max(240));
+        let card_w = self.scaled(370).min((mw - 16).max(240));
         let inner_w = (card_w - pad * 2).max(120);
-        let status_w = 62;
+        let status_w = self.scaled(62);
         let title_w = (inner_w - status_w - 6).max(100);
 
         let dist_part = self.live.player.as_ref().map(|p| {
@@ -1446,7 +1654,7 @@ impl AppState {
             tx + card_w - pad - status_w,
             y,
             tx + card_w - pad,
-            y + 18,
+            y + title_h,
             DT_RIGHT,
         );
         y += title_h + 4;
@@ -1511,8 +1719,8 @@ impl AppState {
             y += shot_h + 6;
         } else if shot_loading {
             SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
-            draw_text_line(hdc, "Loading screenshot...", tx + pad, y, tx + card_w - pad, y + 18, DT_LEFT);
-            y += 18 + 6;
+            draw_text_line(hdc, "Loading screenshot...", tx + pad, y, tx + card_w - pad, y + self.scaled(18), DT_LEFT);
+            y += self.scaled(18) + 6;
         }
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
@@ -1528,13 +1736,13 @@ impl AppState {
             tx + pad,
             y,
             tx + card_w - pad,
-            y + 18,
+            y + self.scaled(18),
             DT_LEFT,
         );
     }
 
     unsafe fn draw_status_bar(&self, hdc: HDC) {
-        let y0 = self.win_h - STATUS_HEIGHT;
+        let y0 = self.win_h - self.status_height();
         fill_rect_rgb(hdc, 0, y0, self.win_w, self.win_h, 0x0E121A);
         fill_rect_rgb(hdc, 0, y0, self.win_w, y0 + 1, COL_BORDER);
 
@@ -1772,6 +1980,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
+        WM_HSCROLL => {
+            if lparam as HWND == state.slider_hwnd {
+                // SB_THUMBTRACK (5) fires continuously while dragging; apply the
+                // new size live but only write progress.json on release/other ends.
+                let code = (wparam & 0xFFFF) as u32;
+                let pos = SendMessageW(state.slider_hwnd, TBM_GETPOS, 0, 0) as i32;
+                state.apply_text_scale(pos as f32 / 100.0, code != 5);
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
@@ -1789,7 +2007,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 && !hit_rect(nb, x, y)
                 && !hit_rect(ab, x, y)
                 && !hit_rect(amb, x, y)
-                && y < state.win_h - STATUS_HEIGHT
+                && y < state.win_h - state.status_height()
             {
                 state.dragging = true;
                 state.drag_moved = false;
@@ -1824,7 +2042,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // plain Right-Click keeps its existing behaviour (sidebar category solo).
             if wparam & 0x0004 != 0
                 && x >= state.sidebar_w()
-                && y < state.win_h - STATUS_HEIGHT
+                && y < state.win_h - state.status_height()
             {
                 let (mx, my, mw, mh) = state.map_rect();
                 let (u, v) = state.cam.viewport_to_uv(
@@ -1874,7 +2092,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             ScreenToClient(hwnd, &mut pt);
             if pt.x < state.sidebar_w() {
                 // Touchpads send many small deltas (< 120): scale, don't divide first, or they round to 0.
-                let step = -delta * ROW_HEIGHT * 3 / 120;
+                let step = -delta * state.row_height() * 3 / 120;
                 state.list_scroll = (state.list_scroll + step).clamp(0, state.max_list_scroll());
                 state.invalidate();
             } else {
@@ -2044,9 +2262,10 @@ fn main() {
         return;
     }
 
-    let font_regular = unsafe { make_font(15, false) };
-    let font_bold = unsafe { make_font(15, true) };
-    let font_small = unsafe { make_font(13, false) };
+    let text_scale = sanitize_text_scale(progress.text_scale);
+    let font_regular = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, false) };
+    let font_bold = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, true) };
+    let font_small = unsafe { make_font((13.0 * text_scale).round().max(6.0) as i32, false) };
     let edit_bg_brush = unsafe { CreateSolidBrush(rgb_to_colorref(COL_BG)) };
 
     let edit_cls = to_wide("EDIT");
@@ -2070,6 +2289,29 @@ fn main() {
         // Set placeholder banner text (EM_SETCUEBANNER = 0x1501)
         let cue = to_wide("Search categories or collectibles... (F)");
         SendMessageW(h, 0x1501, 1, cue.as_ptr() as LPARAM);
+        h
+    };
+
+    let slider_cls = to_wide("msctls_trackbar32");
+    let slider_hwnd = unsafe {
+        let h = CreateWindowExW(
+            0,
+            slider_cls.as_ptr(),
+            empty_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            104,
+            122,
+            200,
+            24,
+            hwnd,
+            IDC_FONT_SLIDER as HMENU,
+            hinst,
+            ptr::null(),
+        );
+        // Range 75..=250 percent, MAKELPARAM(min, max) in the lparam.
+        SendMessageW(h, TBM_SETRANGE, 1, (((TEXT_SCALE_MAX * 100.0) as isize) << 16) | ((TEXT_SCALE_MIN * 100.0) as isize));
+        SendMessageW(h, TBM_SETPAGESIZE, 0, 10);
+        SendMessageW(h, TBM_SETPOS, 1, (text_scale * 100.0).round() as isize);
         h
     };
 
@@ -2102,6 +2344,8 @@ fn main() {
     let mut state = Box::new(AppState {
         hwnd,
         search_hwnd,
+        slider_hwnd,
+        text_scale,
         font_regular,
         font_bold,
         font_small,
@@ -2173,6 +2417,7 @@ fn main() {
     } else if !state.seen_follow_tip {
         state.show_follow_tip = true;
     }
+    state.layout_controls();
     state.start_data_load(false);
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -2194,5 +2439,55 @@ fn main() {
         DeleteObject(s.font_bold);
         DeleteObject(s.font_small);
         DeleteObject(s.edit_bg_brush);
+    }
+}
+
+#[cfg(test)]
+mod font_scale_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_text_scale_clamps_and_defaults() {
+        assert_eq!(sanitize_text_scale(1.0), 1.0);
+        assert_eq!(sanitize_text_scale(0.0), 1.0);
+        assert_eq!(sanitize_text_scale(-2.0), 1.0);
+        assert_eq!(sanitize_text_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_text_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_text_scale(0.5), TEXT_SCALE_MIN);
+        assert_eq!(sanitize_text_scale(9.0), TEXT_SCALE_MAX);
+        assert_eq!(sanitize_text_scale(1.5), 1.5);
+    }
+
+    #[test]
+    fn top_layout_at_full_scale_matches_the_original_rows() {
+        let t = compute_top_layout(1.0);
+        assert_eq!(t.edit_y, 30);
+        assert_eq!(t.btn1_y, 62);
+        assert_eq!(t.btn2_y, 92);
+        assert_eq!(t.slider_y, 122);
+        assert_eq!(t.progress_y, 154);
+        assert_eq!(t.live_y, 178);
+        assert_eq!(t.list_top, 206);
+    }
+
+    #[test]
+    fn top_layout_grows_with_scale() {
+        let small = compute_top_layout(0.75);
+        let big = compute_top_layout(2.0);
+        assert!(big.list_top > small.list_top);
+        assert!(big.btn_h > small.btn_h);
+        assert_eq!(big.btn_h, 48);
+        assert_eq!(small.btn_h, 18);
+    }
+
+    #[test]
+    fn text_scale_defaults_for_old_progress_files() {
+        let p: UserProgress =
+            serde_json::from_str(r#"{"collected":[],"enabled_categories":null}"#).unwrap();
+        assert_eq!(p.text_scale, 1.0);
+        let p: UserProgress =
+            serde_json::from_str(r#"{"collected":[],"enabled_categories":null,"text_scale":1.75}"#)
+                .unwrap();
+        assert_eq!(p.text_scale, 1.75);
     }
 }
