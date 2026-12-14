@@ -302,6 +302,23 @@ impl LiveTracker {
         changed
     }
 
+    /// Where the waypoint bridge script lives, beside the sync mod's storage.
+    pub fn waypoint_script_path(&self) -> Option<PathBuf> {
+        if let Some(scripts) = self
+            .mod_file
+            .as_ref()
+            .and_then(|f| f.parent())
+            .and_then(|d| d.parent())
+        {
+            return Some(scripts.join("gtavimap_waypoint.luau"));
+        }
+        let root = self.larp_root.as_ref()?;
+        [root.join("scripts"), root.join("bin").join("scripts")]
+            .into_iter()
+            .find(|d| d.is_dir())
+            .map(|d| d.join("gtavimap_waypoint.luau"))
+    }
+
     fn try_attach(&mut self) -> bool {
         let Some((pid, exe_name)) = find_game_process() else {
             self.access_denied = false;
