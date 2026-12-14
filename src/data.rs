@@ -15,6 +15,9 @@ const RPF_HOST: &str = "jeanropke.github.io";
 const RPF_SNAP_MAX_M: f64 = 25.0;
 const RPF_SNAP_WIDE_M: f64 = 120.0;
 
+// In-game user measurement, 2026-12-14; upstream has no native weapon coordinates.
+const VERIFIED_PIN_OVERRIDES: &[(&str, f64, f64)] = &[("unique-weapon-027", -2780.0, 4051.0)];
+
 /// Open Map kind -> native files/groups and snap radius. Wide radii are only for
 /// sparse categories whose community pins were measured 15-100 m from game data.
 const RPF_SNAP_SOURCES: &[(&str, &[(&str, &[&str])], f64)] = &[
@@ -358,7 +361,20 @@ pub fn load_map_data(
     let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
     clean_card_pins(&mut data);
     snap_to_rpf_coords(&client, cache_dir, &mut data, force_refresh);
+    apply_verified_pin_overrides(&mut data);
     Ok(data)
+}
+
+fn apply_verified_pin_overrides(data: &mut MapData) {
+    for m in &mut data.markers {
+        if let Some(&(_, x, y)) = VERIFIED_PIN_OVERRIDES.iter().find(|(key, _, _)| key == &m.key) {
+            let (u, v) = game_to_uv(x, y);
+            m.game_x = x;
+            m.game_y = y;
+            m.u = u;
+            m.v = v;
+        }
+    }
 }
 
 /// Normalize a card display name for spatial duplicate detection (strips trailing `(Standard)` /
@@ -1167,6 +1183,32 @@ mod tests {
         for kind in ["hoop", "towatm", "payday", "basejump"] {
             let _ = source(kind);
         }
+    }
+
+    #[test]
+    fn verified_override_moves_shortstraw_to_the_measured_game_position() {
+        let (u, v) = game_to_uv(-2741.0, 4088.0);
+        let mut data = MapData {
+            categories: Vec::new(),
+            markers: vec![Marker {
+                key: "unique-weapon-027".into(),
+                cat_idx: 0,
+                name: "Final Chapter Shortstraw".into(),
+                area: String::new(),
+                desc: String::new(),
+                screenshot: String::new(),
+                rng_warning: false,
+                pays_money: false,
+                game_x: -2741.0,
+                game_y: 4088.0,
+                u,
+                v,
+            }],
+        };
+        apply_verified_pin_overrides(&mut data);
+        let m = &data.markers[0];
+        assert_eq!((m.game_x, m.game_y), (-2780.0, 4051.0));
+        assert_eq!((m.u, m.v), game_to_uv(-2780.0, 4051.0));
     }
 
     #[test]
