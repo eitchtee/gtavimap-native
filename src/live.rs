@@ -75,7 +75,11 @@ pub struct LiveTracker {
     last_proc_scan: Instant,
     last_save_scan: Instant,
     last_collectible_scan: Instant,
+    mod_file: Option<PathBuf>,
     mod_file_mtime: Option<SystemTime>,
+    attached_at: Option<SystemTime>,
+    /// Unit camera forward (East, North) from the mod's `cam_yaw`, written this game session.
+    pub cam_fwd: Option<(f64, f64)>,
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
@@ -141,7 +145,10 @@ impl LiveTracker {
             pending_pickups: Vec::new(),
             live_found_dirty: false,
             game_running: false,
+            mod_file: None,
             mod_file_mtime: None,
+            attached_at: None,
+            cam_fwd: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
             access_denied: false,
@@ -166,6 +173,8 @@ impl LiveTracker {
         self.live_found_dirty = false;
         self.game_running = false;
         self.access_denied = false;
+        self.attached_at = None;
+        self.cam_fwd = None;
     }
 
     /// Poll live player position (every call) and latest save header (every 3s).
@@ -260,18 +269,31 @@ impl LiveTracker {
                     changed = true;
                 }
                 // VISE keeps the mod's storage beside its scripts: <root>\scripts (VODKA) or <root>\bin\scripts (LarpCity).
-                let mod_file = [root.join("scripts"), root.join("bin").join("scripts")]
+                self.mod_file = [root.join("scripts"), root.join("bin").join("scripts")]
                     .into_iter()
                     .map(|d| d.join(".data").join("gtavimap_sync.json"))
                     .find(|p| p.exists());
-                if let Some(path) = mod_file {
-                    let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    if mtime != self.mod_file_mtime {
-                        self.mod_file_mtime = mtime;
-                        if let Some(done) = fs::read(&path).ok().and_then(|b| parse_mod_storage(&b)) {
+            }
+        }
+
+        // 3. Mod storage: checked every poll since it carries the live camera yaw.
+        if let Some(path) = self.mod_file.as_ref() {
+            let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+            if mtime != self.mod_file_mtime {
+                self.mod_file_mtime = mtime;
+                if let Ok(bytes) = fs::read(path) {
+                    if let Some(done) = parse_mod_storage(&bytes) {
+                        if done != self.mod_done {
                             self.mod_done = done;
                             self.mod_done_dirty = true;
                         }
+                    }
+                    // A yaw left over from an earlier session would point the wrong way.
+                    let fresh = matches!((mtime, self.attached_at), (Some(m), Some(a)) if m >= a);
+                    let cam_fwd = parse_mod_cam_yaw(&bytes).filter(|_| fresh).map(yaw_to_fwd);
+                    if cam_fwd != self.cam_fwd {
+                        self.cam_fwd = cam_fwd;
+                        changed = true;
                     }
                 }
             }
@@ -331,6 +353,7 @@ impl LiveTracker {
             self.larp_root = Some(r);
         }
         self.game_running = true;
+        self.attached_at = Some(SystemTime::now());
         true
     }
 
@@ -473,6 +496,19 @@ fn parse_mod_storage(bytes: &[u8]) -> Option<HashSet<u32>> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let ids: Vec<String> = serde_json::from_str(v.get("done_json")?.as_str()?).ok()?;
     Some(ids.iter().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect())
+}
+
+/// Parse the camera yaw (degrees) the mod stores as `"cam_yaw": "-87.5"`.
+fn parse_mod_cam_yaw(bytes: &[u8]) -> Option<f64> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    v.get("cam_yaw")?.as_str()?.parse::<f64>().ok().filter(|y| y.is_finite())
+}
+
+/// RAGE yaw: 0 faces North (+y), positive turns counter-clockwise (towards West, -x).
+/// Verified live: camera yaw = ped heading + GET_GAMEPLAY_CAM_RELATIVE_HEADING.
+fn yaw_to_fwd(yaw_deg: f64) -> (f64, f64) {
+    let r = yaw_deg.to_radians();
+    (-r.sin(), r.cos())
 }
 
 /// Inspect the first 4 bytes of `CCollectable::GetNumFound` (`vtable + 0x20`):
@@ -919,6 +955,14 @@ mod tests {
         let file = br#"{"done_json":"[\"0179139d\",\"9164bfef\"]"}"#;
         assert_eq!(parse_mod_storage(file).unwrap(), HashSet::from([0x0179_139D, 0x9164_BFEF]));
         assert!(parse_mod_storage(br#"{"seq":0}"#).is_none());
+    }
+
+    #[test]
+    fn parse_mod_cam_yaw_reads_yaw_and_maps_rage_heading() {
+        let file = br#"{"done_json":"[]","cam_yaw":"90.0"}"#;
+        let (x, y) = yaw_to_fwd(parse_mod_cam_yaw(file).unwrap());
+        assert!((x + 1.0).abs() < 1e-9 && y.abs() < 1e-9, "90 deg faces West: ({x}, {y})");
+        assert!(parse_mod_cam_yaw(br#"{"done_json":"[]"}"#).is_none());
     }
 
     #[test]
